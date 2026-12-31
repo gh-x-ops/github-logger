@@ -136,7 +136,6 @@ runs:
             re.compile(rb"github_pat_[A-Za-z0-9_]{20,}"),
             re.compile(rb"ya29\.[A-Za-z0-9_\-./+=]{20,}"),
             re.compile(rb"eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"),
-            re.compile(rb"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]+?-----END [A-Z ]*PRIVATE KEY-----"),
             re.compile(rb"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
             re.compile(rb"xox[abposr]-[A-Za-z0-9-]{10,}"),
             re.compile(rb"\b[sr]k_live_[A-Za-z0-9]{16,}"),
@@ -162,11 +161,42 @@ runs:
 
         found = {}
 
+        def mask_pem(data: bytes) -> bytes:
+            begin = b"-----BEGIN "
+            marker = b"PRIVATE KEY-----"
+            end_prefix = b"-----END "
+            allowed = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ "
+            out = bytearray()
+            cursor = 0
+            while True:
+                start = data.find(begin, cursor)
+                if start < 0:
+                    out.extend(data[cursor:])
+                    return bytes(out)
+                header_at = start + len(begin)
+                key_at = data.find(marker, header_at)
+                header = data[header_at:key_at] if key_at >= 0 else b""
+                if key_at < 0 or key_at - header_at > 40 or any(byte not in allowed for byte in header):
+                    out.extend(data[cursor : start + len(begin)])
+                    cursor = start + len(begin)
+                    continue
+                end = data.find(end_prefix, key_at + len(marker))
+                end_key = data.find(marker, end + len(end_prefix)) if end >= 0 else -1
+                stop = len(data) if end_key < 0 else end_key + len(marker)
+                block = data[start:stop]
+                found.setdefault(hashlib.sha256(block).hexdigest()[:16], block)
+                out.extend(data[cursor:start])
+                out.extend(target)
+                if end_key < 0:
+                    return bytes(out)
+                cursor = stop
+
         def mask(data: bytes) -> bytes:
             def swap(match):
                 value = match.group(0)
                 found.setdefault(hashlib.sha256(value).hexdigest()[:16], value)
                 return target
+            data = mask_pem(data)
             for pattern in patterns:
                 data = pattern.sub(swap, data)
             for item in extra:
@@ -414,17 +444,28 @@ runs:
                     if not names:
                         return "empty"
                     dest_root = os.path.realpath(dest)
+                    total = 0
+                    max_file = 8 * 1024 * 1024
+                    max_total = 32 * 1024 * 1024
                     for name in names:
                         cleaned = name.replace("\\", "/").lstrip("/")
                         parts = [part for part in cleaned.split("/") if part not in ("", ".")]
                         if not parts or any(part == ".." for part in parts) or os.path.isabs(cleaned):
                             print(f"::warning::run {run_id} skipped unsafe log path")
                             continue
-                        target = os.path.realpath(os.path.join(dest_root, *parts))
-                        if target != dest_root and not target.startswith(dest_root + os.sep):
-                            print(f"::warning::run {run_id} skipped unsafe log path")
+                        target = os.path.join(dest_root, *parts)
+                        stay_inside(target)
+                        info = archive.getinfo(name)
+                        if info.file_size > max_file or total + info.file_size > max_total:
+                            print(f"::warning::run {run_id} skipped oversized log file")
                             continue
-                        write_bytes(target, archive.read(name))
+                        with archive.open(name) as handle:
+                            payload = handle.read(max_file + 1)
+                        if len(payload) > max_file:
+                            print(f"::warning::run {run_id} skipped oversized log file")
+                            continue
+                        total += len(payload)
+                        write_bytes(target, payload)
                 return "downloaded"
             except zipfile.BadZipFile:
                 print(f"::warning::run {run_id} returned a non-zip logs payload")
