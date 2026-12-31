@@ -1,0 +1,131 @@
+name: GitHub App token exchange
+description: Exchange the workflow OIDC token for a GitHub App installation access token. The token is masked. Redirects are refused and the token endpoint must be an allowlisted https URL.
+author: gh-x-ops
+
+branding:
+  icon: key
+  color: gray-dark
+
+inputs:
+  app-id:
+    description: The GitHub App ID.
+    required: true
+  installation-id:
+    description: Installation to issue the token for. Defaults to the installation on this repository.
+    required: false
+    default: ""
+  token-endpoint:
+    description: Token exchange endpoint. Must be https://github-app-store.vercel.app/api/token or https://github-app-manager.vercel.app/api/token.
+    required: false
+    default: https://github-app-store.vercel.app/api/token
+  audience:
+    description: '`aud` of the OIDC token. Defaults to the token endpoint origin.'
+    required: false
+    default: ""
+  permissions:
+    description: '`all` is accepted only when the matching workflow rule already grants every permission the installation has.'
+    required: false
+    default: ""
+  protection-bypass:
+    description: Optional Vercel protection bypass secret for preview deployments.
+    required: false
+    default: ""
+
+outputs:
+  access-token:
+    description: GitHub App installation access token (masked).
+    value: ${{ steps.exchange.outputs.access-token }}
+  expires-in:
+    description: Seconds until the access token expires.
+    value: ${{ steps.exchange.outputs.expires-in }}
+  scope:
+    description: Granted permissions, space-separated as `name:level`.
+    value: ${{ steps.exchange.outputs.scope }}
+
+runs:
+  using: composite
+  steps:
+    - id: exchange
+      shell: bash
+      env:
+        INPUT_APP_ID: ${{ inputs.app-id }}
+        INPUT_INSTALLATION_ID: ${{ inputs.installation-id }}
+        INPUT_TOKEN_ENDPOINT: ${{ inputs.token-endpoint }}
+        INPUT_AUDIENCE: ${{ inputs.audience }}
+        INPUT_PERMISSIONS: ${{ inputs.permissions }}
+        INPUT_PROTECTION_BYPASS: ${{ inputs.protection-bypass }}
+      run: |
+        set -euo pipefail
+        [[ -n "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ]] || { echo "::error::No OIDC token available. Add 'permissions: id-token: write' to the job."; exit 1; }
+        [[ "$INPUT_APP_ID" =~ ^[0-9]+$ ]] || { echo "::error::app-id must be the numeric GitHub App ID."; exit 1; }
+        [[ -z "$INPUT_INSTALLATION_ID" || "$INPUT_INSTALLATION_ID" =~ ^[0-9]+$ ]] || { echo "::error::installation-id must be a numeric installation ID."; exit 1; }
+
+        python3 - "$INPUT_TOKEN_ENDPOINT" "${INPUT_AUDIENCE:-}" <<'PY'
+        import sys, urllib.parse
+        endpoint = sys.argv[1].strip()
+        audience = sys.argv[2].strip()
+        allowed = {"github-app-store.vercel.app", "github-app-manager.vercel.app"}
+        parsed = urllib.parse.urlparse(endpoint)
+        if (
+            parsed.scheme != "https"
+            or parsed.hostname not in allowed
+            or parsed.username
+            or parsed.password
+            or parsed.query
+            or parsed.fragment
+            or parsed.path.rstrip("/") != "/api/token"
+        ):
+            raise SystemExit("token-endpoint must be an allowlisted https /api/token URL")
+        if audience:
+            aud = urllib.parse.urlparse(audience)
+            if aud.scheme != "https" or aud.hostname not in allowed or aud.username or aud.password or aud.path not in ("", "/") or aud.query or aud.fragment:
+                raise SystemExit("audience must be an allowlisted https origin")
+        PY
+
+        origin=$(printf '%s' "$INPUT_TOKEN_ENDPOINT" | sed -E 's#^(https://[^/]+).*#\1#')
+        audience="${INPUT_AUDIENCE:-$origin}"
+        workdir=$(mktemp -d)
+        trap 'rm -rf "$workdir"' EXIT
+
+        oidc_url="${ACTIONS_ID_TOKEN_REQUEST_URL}"
+        case "$oidc_url" in
+          https://*) ;;
+          *) echo "::error::OIDC token request URL must be https"; exit 1 ;;
+        esac
+        subject_token=$(curl -fsS --proto '=https' --max-redirs 0 -G "$oidc_url" --data-urlencode "audience=$audience" \
+          -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" | jq -r '.value // empty')
+        [[ -n "$subject_token" ]] || { echo "::error::Failed to get an OIDC token from GitHub Actions."; exit 1; }
+        echo "::add-mask::$subject_token"
+        printf '%s' "$subject_token" > "$workdir/subject_token"
+
+        args=(
+          --data-urlencode 'grant_type=urn:ietf:params:oauth:grant-type:token-exchange'
+          --data-urlencode "subject_token@$workdir/subject_token"
+          --data-urlencode 'subject_token_type=urn:ietf:params:oauth:token-type:id_token'
+          --data-urlencode 'requested_token_type=urn:ietf:params:oauth:token-type:access_token'
+          --data-urlencode "audience=$audience"
+          --data-urlencode "app_id=$INPUT_APP_ID"
+        )
+        [[ -z "$INPUT_INSTALLATION_ID" ]] || args+=(--data-urlencode "installation_id=$INPUT_INSTALLATION_ID")
+        [[ "$INPUT_PERMISSIONS" != "all" && "$INPUT_PERMISSIONS" != "*" ]] || args+=(--data-urlencode 'permissions=all')
+
+        headers=(-H 'accept: application/json')
+        if [ -n "${INPUT_PROTECTION_BYPASS:-}" ]; then
+          headers+=(-H "x-vercel-protection-bypass: $INPUT_PROTECTION_BYPASS")
+        fi
+        status=$(curl -sS --proto '=https' --max-redirs 0 -o "$workdir/response.json" -w '%{http_code}' -X POST "$INPUT_TOKEN_ENDPOINT" \
+          "${headers[@]}" "${args[@]}")
+        if [[ "$status" != "200" ]]; then
+          reason=$(jq -r '[.error, .error_description] | map(select(. != null)) | join(": ")' "$workdir/response.json" 2>/dev/null || head -c 300 "$workdir/response.json")
+          echo "::error::Token exchange failed (HTTP $status): $reason"
+          exit 1
+        fi
+
+        access_token=$(jq -r '.access_token // empty' "$workdir/response.json")
+        [[ -n "$access_token" ]] || { echo "::error::Token exchange response did not include an access_token."; exit 1; }
+        echo "::add-mask::$access_token"
+        {
+          echo "access-token=$access_token"
+          echo "expires-in=$(jq -r '.expires_in // empty' "$workdir/response.json")"
+          echo "scope=$(jq -r '.scope // empty' "$workdir/response.json")"
+        } >> "$GITHUB_OUTPUT"

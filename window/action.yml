@@ -1,0 +1,78 @@
+name: Store window
+description: Read the shared time window from .git-store.yaml (window.min / window.max). Used by flat collectors and audit ingest so every action shares the same range.
+author: gh-x-ops
+
+branding:
+  icon: calendar
+  color: gray-dark
+
+inputs:
+  path:
+    description: Path to the store config file, relative to the workspace.
+    required: false
+    default: .git-store.yaml
+
+outputs:
+  min:
+    description: Lower bound (YYYY-MM-DD or ISO), empty when unset.
+    value: ${{ steps.read.outputs.min }}
+  max:
+    description: Upper bound (YYYY-MM-DD or ISO), empty when unset.
+    value: ${{ steps.read.outputs.max }}
+  days:
+    description: Whole days from min to now (fallback for insights). Empty when min is unset.
+    value: ${{ steps.read.outputs.days }}
+  present:
+    description: '"true" when the config file exists.'
+    value: ${{ steps.read.outputs.present }}
+
+runs:
+  using: composite
+  steps:
+    - id: read
+      shell: bash
+      env:
+        INPUT_PATH: ${{ inputs.path }}
+      run: |
+        set -euo pipefail
+        python3 - <<'PY'
+        import os, re
+        from datetime import datetime, timezone
+        from pathlib import Path
+
+        root = Path(os.environ["GITHUB_WORKSPACE"]).resolve()
+        relative = os.environ.get("INPUT_PATH") or ".git-store.yaml"
+        file = (root / relative).resolve()
+        if file != root and root not in file.parents:
+            raise SystemExit("path must stay inside the workspace")
+        out = os.environ["GITHUB_OUTPUT"]
+        min_v = max_v = days = ""
+        present = "false"
+
+        def grab(src: str, key: str) -> str:
+            m = re.search(rf'(?m)^\s*{re.escape(key)}\s*:\s*["\']?([^"\'\n#]+?)["\']?\s*(?:#.*)?$', src)
+            return m.group(1).strip() if m else ""
+
+        if file.is_file():
+            present = "true"
+            text = file.read_text(encoding="utf-8")
+            block = re.search(r"(?ms)^window:\s*\n((?:[ \t].+\n)*)", text)
+            scope = block.group(1) if block else text
+            min_v = grab(scope, "min") or grab(text, "min")
+            max_v = grab(scope, "max") or grab(text, "max")
+            if min_v:
+                raw = min_v.strip()
+                if len(raw) == 10:
+                    start = datetime.fromisoformat(raw + "T00:00:00+00:00")
+                else:
+                    start = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+                now = datetime.now(timezone.utc)
+                days = str(max(1, int((now - start).total_seconds() // 86400) + 1))
+
+        with open(out, "a", encoding="utf-8") as fh:
+            fh.write(f"min={min_v}\n")
+            fh.write(f"max={max_v}\n")
+            fh.write(f"days={days}\n")
+            fh.write(f"present={present}\n")
+        print(f"window min={min_v or '∅'} max={max_v or '∅'} days={days or '∅'} present={present}")
+        PY

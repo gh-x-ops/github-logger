@@ -1,0 +1,333 @@
+name: Migrate flat insights and events
+description: Merge github-insights and github-events from a flat checkout into github-orgs and github-repos. Rows are rewritten to the current field names and values. Does not commit.
+author: gh-x-ops
+
+branding:
+  icon: folder
+  color: gray-dark
+
+inputs:
+  source:
+    description: Directory that contains the flat github-insights and github-events folders.
+    required: true
+  folder:
+    description: Store directory to write, relative to the workspace.
+    required: false
+    default: .
+  min:
+    description: Optional lower bound (YYYY-MM-DD or ISO).
+    required: false
+    default: ""
+  max:
+    description: Optional upper bound (YYYY-MM-DD or ISO).
+    required: false
+    default: ""
+
+outputs:
+  insights:
+    description: Number of insight files written.
+    value: ${{ steps.migrate.outputs.insights }}
+  events:
+    description: Number of event files written.
+    value: ${{ steps.migrate.outputs.events }}
+
+runs:
+  using: composite
+  steps:
+    - id: migrate
+      shell: bash
+      env:
+        INPUT_SOURCE: ${{ inputs.source }}
+        INPUT_FOLDER: ${{ inputs.folder }}
+        INPUT_MIN: ${{ inputs.min }}
+        INPUT_MAX: ${{ inputs.max }}
+      run: |
+        set -euo pipefail
+        python3 - "$GITHUB_WORKSPACE" <<'PY'
+        import json, os, re, sys
+        from pathlib import Path
+
+        root = Path(sys.argv[1]).resolve()
+        source = Path(os.environ["INPUT_SOURCE"])
+        if not source.is_absolute():
+            source = root / source
+        source = source.resolve()
+        if source != root and root not in source.parents:
+            raise SystemExit("source must stay inside the workspace")
+        folder = (os.environ.get("INPUT_FOLDER") or ".").strip() or "."
+        dest = root if folder == "." else (root / folder).resolve()
+        if dest != root and root not in dest.parents:
+            raise SystemExit("folder must stay inside the workspace")
+
+        def stay_inside(base, path):
+            base_real = Path(base).resolve()
+            target = Path(path)
+            lexical = target if target.is_absolute() else (base_real / target)
+            try:
+                relative = lexical.relative_to(base_real)
+            except ValueError:
+                raise SystemExit("path must stay inside the workspace")
+            current = base_real
+            for part in relative.parts:
+                if part in ("", "."):
+                    continue
+                if part == "..":
+                    raise SystemExit("path must stay inside the workspace")
+                current = current / part
+                if current.is_symlink():
+                    raise SystemExit("symlinks are not allowed")
+                if not current.exists():
+                    break
+            return target
+
+        def write_confined(base, path, text, binary=False):
+            target = stay_inside(base, path)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            stay_inside(base, target.parent)
+            if target.exists():
+                stay_inside(base, target)
+            if binary:
+                target.write_bytes(text)
+            else:
+                target.write_text(text)
+
+        PEOPLE = {"user", "User"}
+
+        def bound(value, end_of_day=False):
+            text = str(value or "").strip()
+            if not text:
+                return ""
+            if re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
+                return text + ("T23:59:59Z" if end_of_day else "T00:00:00Z")
+            if text.endswith("Z") or re.search(r"[+-]\d{2}:\d{2}$", text):
+                return text
+            if "T" in text:
+                return text[:-1] + "Z" if text.endswith("z") else text + "Z"
+            return text
+
+        minimum = bound(os.environ.get("INPUT_MIN"), False)
+        maximum = bound(os.environ.get("INPUT_MAX"), True)
+
+        def in_window(stamp):
+            text = str(stamp or "")
+            if not text:
+                return True
+            if minimum and text < minimum:
+                return False
+            if maximum and text > maximum:
+                return False
+            return True
+
+        def read_jsonl(path):
+            stay_inside(root, path)
+            if path.is_symlink() or not path.is_file():
+                return []
+            rows = []
+            for line in path.read_text().splitlines():
+                if line.strip():
+                    rows.append(json.loads(line))
+            return rows
+
+        def write_jsonl(path, rows):
+            write_confined(dest, path, "".join(json.dumps(row, separators=(",", ":")) + "\n" for row in rows))
+
+        def write_index(repo_id, org_id):
+            if not str(repo_id).isdigit() or not str(org_id).isdigit():
+                raise SystemExit("repository and organization ids must be numeric")
+            path = dest / "github-repos" / str(repo_id) / "index.json"
+            current = {}
+            stay_inside(dest, path)
+            if path.is_symlink():
+                raise SystemExit("symlinks are not allowed")
+            if path.is_file():
+                try:
+                    loaded = json.loads(path.read_text())
+                except json.JSONDecodeError:
+                    loaded = {}
+                if isinstance(loaded, dict):
+                    current = {key: value for key, value in loaded.items() if value not in (None, "")}
+            current["repo"] = int(repo_id) if str(repo_id).isdigit() else repo_id
+            current["org"] = int(org_id) if str(org_id).isdigit() else org_id
+            write_confined(dest, path, json.dumps(current, indent=2, sort_keys=True) + "\n")
+
+        def clean(value):
+            if isinstance(value, list):
+                return [clean(item) for item in value]
+            if not isinstance(value, dict):
+                return value
+            if isinstance(value.get("login"), str):
+                cleaned = {}
+                if value.get("id") is not None:
+                    cleaned["id"] = value.get("id")
+                if value.get("type") not in (None, ""):
+                    cleaned["type"] = value.get("type")
+                return cleaned
+            if isinstance(value.get("email"), str) and isinstance(value.get("name"), str):
+                return {}
+            cleaned = {}
+            for key, item in value.items():
+                if re.search(r"url$", key, re.I) or key in {"full_name", "node_id", "login", "name"}:
+                    continue
+                if key in {"repo", "repository"} and isinstance(item, dict) and item.get("id") is not None:
+                    cleaned[key] = str(item["id"])
+                else:
+                    cleaned[key] = clean(item)
+            return cleaned
+
+        def actor_id(actor):
+            if isinstance(actor, dict):
+                return str(actor.get("id") or "")
+            text = str(actor or "")
+            if re.search(r"\[bot\]$", text, re.I):
+                return ""
+            return text
+
+        def insight_kind(name):
+            if name == "window.jsonl":
+                return "window"
+            if name == "subject-stats.jsonl":
+                return "subject"
+            if name == "time-stats.jsonl" or name.endswith("-time.jsonl"):
+                return "time"
+            if name.endswith("-routes.jsonl"):
+                return "routes"
+            return ""
+
+        def insight_key(kind, row):
+            if kind == "window":
+                return f"{row.get('min')}\0{row.get('max')}"
+            if kind == "subject":
+                return f"{row.get('subject_type')}\0{row.get('subject_id')}"
+            if kind == "time":
+                return str(row.get("timestamp") or "")
+            if kind == "routes":
+                return f"{row.get('http_method')}\0{row.get('api_route')}"
+            return ""
+
+        def insight_time(kind, row):
+            if kind == "window":
+                return str(row.get("min") or "")
+            if kind == "time":
+                return str(row.get("timestamp") or "")
+            return str(row.get("last_request_timestamp") or "")
+
+        def normalize_insight(kind, row):
+            kept = {key: value for key, value in row.items() if value not in (None, "")}
+            if kind == "subject" and kept.get("subject_type") in PEOPLE and kept.get("subject_id") is not None:
+                kept["subject_name"] = str(kept["subject_id"])
+            return kept
+
+        def insight_in_window(kind, row):
+            if kind == "time":
+                return in_window(row.get("timestamp"))
+            if kind in {"subject", "routes"}:
+                return in_window(row.get("last_request_timestamp"))
+            if kind == "window":
+                start = str(row.get("min") or "")
+                end = str(row.get("max") or "")
+                if maximum and start and start > maximum:
+                    return False
+                if minimum and end and end < minimum:
+                    return False
+                return True
+            return True
+
+        insights_written = 0
+        events_written = 0
+        insight_dir = source / "github-insights"
+        if insight_dir.is_dir():
+            for path in sorted(insight_dir.glob("*.jsonl")):
+                match = re.fullmatch(r"(\d+)\.(.+)", path.name)
+                if not match:
+                    print(f"skip insight {path.name}")
+                    continue
+                org_id, name = match.group(1), match.group(2)
+                kind = insight_kind(name)
+                if not kind:
+                    print(f"skip insight {path.name}")
+                    continue
+                target = dest / "github-orgs" / org_id / "insights" / name
+                by_key = {}
+                for row in read_jsonl(target):
+                    row = normalize_insight(kind, row)
+                    key = insight_key(kind, row)
+                    if key and insight_in_window(kind, row):
+                        by_key[key] = row
+                added = 0
+                for row in read_jsonl(path):
+                    row = normalize_insight(kind, row)
+                    key = insight_key(kind, row)
+                    if not key or not insight_in_window(kind, row) or key in by_key:
+                        continue
+                    by_key[key] = row
+                    added += 1
+                rows = sorted(by_key.values(), key=lambda row: (insight_time(kind, row), insight_key(kind, row)))
+                if not rows:
+                    continue
+                write_jsonl(target, rows)
+                insights_written += 1
+                print(f"github-orgs/{org_id}/insights/{name} (+{added})")
+
+        events_dir = source / "github-events"
+        if events_dir.is_dir():
+            grouped = {}
+            orgs = {}
+            for path in sorted(events_dir.glob("*.jsonl")):
+                for row in read_jsonl(path):
+                    repo_id = row.get("repo")
+                    org_id = row.get("org")
+                    if repo_id in (None, "") or org_id in (None, ""):
+                        print(f"skip event without repo or org in {path.name}")
+                        continue
+                    if not str(repo_id).isdigit() or not str(org_id).isdigit():
+                        print(f"skip event with non-numeric repo or org in {path.name}")
+                        continue
+                    if not in_window(row.get("created_at")):
+                        continue
+                    actor = actor_id(row.get("actor"))
+                    cleaned = {
+                        "created_at": row.get("created_at"),
+                        "type": row.get("type"),
+                        "payload": clean(row.get("payload") or {}),
+                        "id": str(row.get("id") or ""),
+                        "public": row.get("public"),
+                        "actor": actor,
+                    }
+                    cleaned = {key: value for key, value in cleaned.items() if value not in (None, "") or key == "payload"}
+                    if not cleaned.get("id"):
+                        continue
+                    grouped.setdefault(str(repo_id), {})[cleaned["id"]] = cleaned
+                    orgs[str(repo_id)] = str(org_id)
+            for repo_id, incoming in sorted(grouped.items()):
+                target = dest / "github-repos" / repo_id / "events.jsonl"
+                by_id = {}
+                for row in read_jsonl(target):
+                    row = dict(row)
+                    row.pop("org", None)
+                    row.pop("repo", None)
+                    row["actor"] = actor_id(row.get("actor"))
+                    row["payload"] = clean(row.get("payload") or {})
+                    if row.get("id") is not None:
+                        row["id"] = str(row["id"])
+                    if row.get("id") and in_window(row.get("created_at")):
+                        by_id[row["id"]] = {key: value for key, value in row.items() if value not in (None, "") or key == "payload"}
+                added = 0
+                for event_id, row in incoming.items():
+                    if event_id in by_id:
+                        continue
+                    by_id[event_id] = row
+                    added += 1
+                rows = sorted(by_id.values(), key=lambda row: (str(row.get("created_at") or ""), str(row.get("id") or "")))
+                if rows:
+                    write_jsonl(target, rows)
+                    events_written += 1
+                write_index(repo_id, orgs[repo_id])
+                print(f"github-repos/{repo_id}/events.jsonl (+{added})")
+
+        output = os.environ.get("GITHUB_OUTPUT")
+        if output:
+            with open(output, "a") as handle:
+                handle.write(f"insights={insights_written}\n")
+                handle.write(f"events={events_written}\n")
+        print(f"{insights_written} insight files, {events_written} event files")
+        PY

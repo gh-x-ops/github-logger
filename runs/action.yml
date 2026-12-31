@@ -1,0 +1,548 @@
+name: Flat runs
+description: Download recent workflow runs with their logs and the workflow file. Writes github-workflows/{path}/{runId}/ (run.json includes repo id), masks secrets before writing, and does not commit.
+author: gh-x-ops
+
+branding:
+  icon: download
+  color: gray-dark
+
+inputs:
+  app-id:
+    description: The GitHub App ID.
+    required: true
+  installation-id:
+    description: Installation to read with.
+    required: true
+  token-endpoint:
+    description: Token exchange endpoint.
+    required: false
+    default: https://github-app-store.vercel.app/api/token
+  audience:
+    description: '`aud` of the OIDC token. Defaults to the token endpoint origin.'
+    required: false
+    default: ''
+  repositories:
+    description: JSON array from the repositories action.
+    required: true
+  folder:
+    description: Parent folder for account directories, relative to the workspace. Use `.` for the repo root.
+    required: false
+    default: "."
+  max-runs:
+    description: Maximum number of recent completed runs to keep per repository. Existing runs already on disk count toward the limit and are not re-downloaded.
+    required: false
+    default: "30"
+  min:
+    description: Optional lower bound on run created_at (YYYY-MM-DD or ISO timestamp). Runs older than this are skipped.
+    required: false
+    default: ""
+  max:
+    description: Optional upper bound on run created_at (YYYY-MM-DD or ISO timestamp). Runs newer than this are skipped.
+    required: false
+    default: ""
+  replacement:
+    description: Text written in place of every secret found in logs or workflow files.
+    required: false
+    default: "[REDACTED]"
+  secret-file:
+    description: Optional mode 0600 file of null-separated exact values to mask as well.
+    required: false
+    default: ""
+
+outputs:
+  count:
+    description: Number of runs newly written this step.
+    value: ${{ steps.download.outputs.count }}
+  secrets:
+    description: Number of distinct secret values that were masked.
+    value: ${{ steps.download.outputs.secrets }}
+
+runs:
+  using: composite
+  steps:
+    - id: token
+      uses: $/token
+      with:
+        app-id: ${{ inputs.app-id }}
+        installation-id: ${{ inputs.installation-id }}
+        token-endpoint: ${{ inputs.token-endpoint }}
+        audience: ${{ inputs.audience }}
+
+    - id: download
+      shell: bash
+      env:
+        INPUT_TOKEN: ${{ steps.token.outputs.access-token }}
+        INPUT_REPOSITORIES: ${{ inputs.repositories }}
+        INPUT_FOLDER: ${{ inputs.folder }}
+        INPUT_MAX_RUNS: ${{ inputs.max-runs }}
+        INPUT_MIN: ${{ inputs.min }}
+        INPUT_MAX: ${{ inputs.max }}
+        INPUT_REPLACEMENT: ${{ inputs.replacement }}
+        INPUT_SECRET_FILE: ${{ inputs.secret-file }}
+      run: |
+        set -euo pipefail
+        python3 - "$GITHUB_WORKSPACE" <<'PY'
+        import base64, hashlib, io, json, os, re, shutil, sys, zipfile
+        import urllib.error, urllib.parse, urllib.request
+        from datetime import datetime, timezone
+
+        root = os.path.realpath(sys.argv[1])
+        token = os.environ["INPUT_TOKEN"]
+        folder = os.environ.get("INPUT_FOLDER") or "."
+        max_runs = max(1, int(os.environ.get("INPUT_MAX_RUNS") or "30"))
+        replacement = os.environ.get("INPUT_REPLACEMENT") or "[REDACTED]"
+        repositories = json.loads(os.environ.get("INPUT_REPOSITORIES") or "[]")
+        output = os.environ.get("GITHUB_OUTPUT")
+
+        def bound(value, end_of_day=False):
+            text = (value or "").strip()
+            if not text:
+                return ""
+            if len(text) == 10 and text[4] == "-" and text[7] == "-":
+                text = text + ("T23:59:59+00:00" if end_of_day else "T00:00:00+00:00")
+            elif text.endswith("Z") or text.endswith("z"):
+                text = text[:-1] + "+00:00"
+            elif "T" in text and not re.search(r"[+-]\d{2}:\d{2}$", text):
+                text = text + "+00:00"
+            stamp = datetime.fromisoformat(text)
+            if stamp.tzinfo is None:
+                stamp = stamp.replace(tzinfo=timezone.utc)
+            return stamp.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        min_created = bound(os.environ.get("INPUT_MIN"), end_of_day=False)
+        max_created = bound(os.environ.get("INPUT_MAX"), end_of_day=True)
+
+        def in_window(created):
+            stamp = bound(created or "")
+            if not stamp:
+                return not min_created and not max_created
+            if min_created and stamp < min_created:
+                return False
+            if max_created and stamp > max_created:
+                return False
+            return True
+
+        def created_query():
+            if min_created and max_created:
+                return f"{min_created[:10]}..{max_created[:10]}"
+            if min_created:
+                return f">={min_created[:10]}"
+            if max_created:
+                return f"<={max_created[:10]}"
+            return ""
+
+        patterns = [
+            re.compile(rb"(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}"),
+            re.compile(rb"github_pat_[A-Za-z0-9_]{20,}"),
+            re.compile(rb"ya29\.[A-Za-z0-9_\-./+=]{20,}"),
+            re.compile(rb"eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"),
+            re.compile(rb"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]+?-----END [A-Z ]*PRIVATE KEY-----"),
+            re.compile(rb"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
+            re.compile(rb"xox[abposr]-[A-Za-z0-9-]{10,}"),
+            re.compile(rb"\b[sr]k_live_[A-Za-z0-9]{16,}"),
+            re.compile(rb"\bnpm_[A-Za-z0-9]{36}\b"),
+            re.compile(rb"\bglpat-[A-Za-z0-9_-]{20,}"),
+            re.compile(rb"\bsk-(?:proj-|ant-)?[A-Za-z0-9_-]{32,}"),
+        ]
+        extra = []
+        secret_file = os.environ.get("INPUT_SECRET_FILE") or ""
+        if secret_file:
+            resolved = os.path.realpath(secret_file)
+            if resolved != root and not resolved.startswith(root + os.sep):
+                raise SystemExit("secret-file must stay inside the workspace")
+            if not os.path.isfile(resolved) or os.path.islink(secret_file):
+                raise SystemExit("secret-file must be a regular file inside the workspace")
+            mode = os.stat(resolved).st_mode & 0o777
+            if mode & 0o077:
+                raise SystemExit("secret-file must be mode 0600")
+            extra = [item for item in open(resolved, "rb").read().split(b"\0") if item]
+        target = replacement.encode()
+        if any(pattern.search(target) for pattern in patterns) or any(item in target for item in extra):
+            raise SystemExit("replacement contains a secret value")
+
+        found = {}
+
+        def mask(data: bytes) -> bytes:
+            def swap(match):
+                value = match.group(0)
+                found.setdefault(hashlib.sha256(value).hexdigest()[:16], value)
+                return target
+            for pattern in patterns:
+                data = pattern.sub(swap, data)
+            for item in extra:
+                if item in data:
+                    found.setdefault(hashlib.sha256(item).hexdigest()[:16], item)
+                    data = data.replace(item, target)
+            return data
+
+        def stay_inside(path):
+            lexical = os.path.abspath(path)
+            if lexical != root and not lexical.startswith(root + os.sep):
+                raise SystemExit("path must stay inside the workspace")
+            current = root
+            relative = os.path.relpath(lexical, root)
+            if relative in (".", ""):
+                return path
+            for part in relative.split(os.sep):
+                if part in ("", "."):
+                    continue
+                if part == "..":
+                    raise SystemExit("path must stay inside the workspace")
+                current = os.path.join(current, part)
+                if os.path.lexists(current) and os.path.islink(current):
+                    raise SystemExit("symlinks are not allowed")
+                if not os.path.lexists(current):
+                    break
+            return path
+
+        def ensure_dir(path):
+            stay_inside(path)
+            current = root
+            relative = os.path.relpath(os.path.abspath(path), root)
+            if relative not in (".", ""):
+                for part in relative.split(os.sep):
+                    current = os.path.join(current, part)
+                    if os.path.lexists(current):
+                        if os.path.islink(current) or not os.path.isdir(current):
+                            raise SystemExit("path must stay inside the workspace")
+                    else:
+                        os.mkdir(current)
+            stay_inside(path)
+
+        def remove_tree(path):
+            if os.path.islink(path):
+                raise SystemExit("symlinks are not allowed")
+            stay_inside(path)
+            if os.path.isdir(path):
+                shutil.rmtree(path)
+
+        def write_bytes(path, data: bytes):
+            stay_inside(path)
+            ensure_dir(os.path.dirname(path))
+            stay_inside(os.path.dirname(path))
+            if os.path.lexists(path):
+                stay_inside(path)
+            with open(path, "wb") as handle:
+                handle.write(mask(data))
+
+        def write_text(path, text: str):
+            write_bytes(path, text.encode("utf-8"))
+
+        def safe(name: str) -> str:
+            cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", name or "").strip("._")
+            return (cleaned[:120] or "workflow")
+
+        def workflow_key_of(run) -> str:
+            path = run.get("path") or ""
+            if path:
+                return safe(path)
+            return safe(run.get("name") or os.path.splitext(os.path.basename(path or "workflow"))[0])
+
+        def actor_of(actor):
+            if not actor:
+                return ""
+            login = actor.get("login") or ""
+            if login.endswith("[bot]"):
+                return login
+            return str(actor.get("id") or "")
+
+        class NoAuthRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, req, fp, code, msg, headers, newurl):
+                new = super().redirect_request(req, fp, code, msg, headers, newurl)
+                if new is None:
+                    return None
+                headers = dict(new.header_items())
+                headers.pop("Authorization", None)
+                return urllib.request.Request(
+                    new.full_url,
+                    data=new.data,
+                    headers=headers,
+                    method=new.get_method(),
+                )
+
+        opener = urllib.request.build_opener(NoAuthRedirect)
+
+        def api(path, method="GET", accept="application/vnd.github+json", raw=False):
+            request = urllib.request.Request(
+                f"https://api.github.com{path}",
+                method=method,
+                headers={
+                    "Authorization": f"Bearer {token}",
+                    "Accept": accept,
+                    "X-GitHub-Api-Version": "2022-11-28",
+                    "User-Agent": "github-logger-runs",
+                },
+            )
+            try:
+                with opener.open(request, timeout=120) as response:
+                    body = response.read()
+                    if raw:
+                        return response.status, body, dict(response.headers)
+                    if not body:
+                        return response.status, None, dict(response.headers)
+                    return response.status, json.loads(body.decode("utf-8")), dict(response.headers)
+            except urllib.error.HTTPError as error:
+                body = error.read()
+                if raw:
+                    return error.code, body, dict(error.headers)
+                try:
+                    parsed = json.loads(body.decode("utf-8")) if body else None
+                except json.JSONDecodeError:
+                    parsed = None
+                return error.code, parsed, dict(error.headers)
+
+        def list_runs(owner, repo):
+            rows = []
+            query = created_query()
+            # Keep paging while a bound can hide eligible runs behind newer or older pages.
+            pages = 10 if (min_created or max_created) else max(1, (max_runs + 99) // 100)
+            for page in range(1, pages + 1):
+                params = f"per_page=100&page={page}&status=completed"
+                if query:
+                    params += f"&{urllib.parse.urlencode({'created': query})}"
+                status, body, _ = api(
+                    f"/repos/{urllib.parse.quote(owner)}/{urllib.parse.quote(repo)}/actions/runs?{params}"
+                )
+                if status in (403, 404):
+                    return status, []
+                if status != 200 or not isinstance(body, dict):
+                    raise SystemExit(f"list runs failed for {owner}/{repo}: HTTP {status}")
+                batch = body.get("workflow_runs") or []
+                if not batch:
+                    break
+                for run in batch:
+                    if in_window(run.get("created_at") or ""):
+                        rows.append(run)
+                oldest = bound(batch[-1].get("created_at") or "")
+                if len(batch) < 100:
+                    break
+                if min_created and oldest and oldest < min_created:
+                    break
+                if not min_created and len(rows) >= max_runs:
+                    break
+            return 200, rows
+
+        def existing_runs(workflows_root, repo_id):
+            found_ids = {}
+            if not os.path.isdir(workflows_root):
+                return found_ids
+            repo_key = str(repo_id)
+            for workflow in os.listdir(workflows_root):
+                workflow_dir = os.path.join(workflows_root, workflow)
+                if os.path.islink(workflow_dir) or not os.path.isdir(workflow_dir):
+                    continue
+                stay_inside(workflow_dir)
+                for run_id in os.listdir(workflow_dir):
+                    meta_path = os.path.join(workflow_dir, run_id, "run.json")
+                    if os.path.islink(meta_path) or not os.path.isfile(meta_path):
+                        continue
+                    stay_inside(meta_path)
+                    try:
+                        meta = json.load(open(meta_path))
+                    except Exception:
+                        continue
+                    if str(meta.get("repo") or "") != repo_key:
+                        continue
+                    found_ids[str(run_id)] = os.path.join(workflow_dir, run_id)
+            return found_ids
+
+        def workflow_from_history(workflows_root, workflow_key, filename, repo_id):
+            workflow_dir = os.path.join(workflows_root, workflow_key)
+            if not os.path.isdir(workflow_dir):
+                return None
+            run_ids = sorted(os.listdir(workflow_dir), key=lambda value: int(value) if value.isdigit() else -1, reverse=True)
+            for run_id in run_ids:
+                meta_path = os.path.join(workflow_dir, run_id, "run.json")
+                candidate = os.path.join(workflow_dir, run_id, filename)
+                if os.path.islink(meta_path) or os.path.islink(candidate) or not os.path.isfile(meta_path) or not os.path.isfile(candidate):
+                    continue
+                stay_inside(candidate)
+                try:
+                    meta = json.load(open(meta_path))
+                except Exception:
+                    continue
+                if str(meta.get("repo") or "") != str(repo_id):
+                    continue
+                return open(candidate, "rb").read(), "history"
+            return None
+
+        def workflow_file(owner, repo, run, workflows_root, workflow_key, repo_id):
+            path = run.get("path") or ""
+            filename = os.path.basename(path) if path else f"{safe(run.get('name') or 'workflow')}.yml"
+            if not path or path.startswith("dynamic/"):
+                return None, filename, "dynamic"
+            quoted = f"/repos/{urllib.parse.quote(owner)}/{urllib.parse.quote(repo)}/contents/{urllib.parse.quote(path)}"
+            for source, query in (("git", f"?ref={urllib.parse.quote(run.get('head_sha') or '')}"), ("api", "")):
+                if source == "git" and not run.get("head_sha"):
+                    continue
+                status, body, _ = api(quoted + query)
+                if status == 200 and isinstance(body, dict) and body.get("encoding") == "base64" and body.get("content"):
+                    return base64.b64decode(body["content"]), filename, source
+            history = workflow_from_history(workflows_root, workflow_key, filename, repo_id)
+            if history:
+                return history[0], filename, history[1]
+            return None, filename, "unavailable"
+
+        def download_logs(owner, repo, run_id, dest):
+            status, body, headers = api(
+                f"/repos/{urllib.parse.quote(owner)}/{urllib.parse.quote(repo)}/actions/runs/{run_id}/logs",
+                accept="application/vnd.github+json",
+                raw=True,
+            )
+            if status == 404:
+                return "not-found"
+            if status == 410:
+                return "expired"
+            if status in (403, 401):
+                print(f"::warning::run {run_id} logs HTTP {status}")
+                return "retry"
+            if status != 200:
+                message = ""
+                try:
+                    message = json.loads(body.decode("utf-8")).get("message", "")
+                except Exception:
+                    message = body[:120].decode("utf-8", "replace")
+                if "expired" in message.lower():
+                    return "expired"
+                print(f"::warning::run {run_id} logs HTTP {status}: {message}")
+                return "retry"
+            if not body:
+                return "empty"
+            try:
+                with zipfile.ZipFile(io.BytesIO(body)) as archive:
+                    names = [name for name in archive.namelist() if not name.endswith("/")]
+                    if not names:
+                        return "empty"
+                    dest_root = os.path.realpath(dest)
+                    for name in names:
+                        cleaned = name.replace("\\", "/").lstrip("/")
+                        parts = [part for part in cleaned.split("/") if part not in ("", ".")]
+                        if not parts or any(part == ".." for part in parts) or os.path.isabs(cleaned):
+                            print(f"::warning::run {run_id} skipped unsafe log path")
+                            continue
+                        target = os.path.realpath(os.path.join(dest_root, *parts))
+                        if target != dest_root and not target.startswith(dest_root + os.sep):
+                            print(f"::warning::run {run_id} skipped unsafe log path")
+                            continue
+                        write_bytes(target, archive.read(name))
+                return "downloaded"
+            except zipfile.BadZipFile:
+                print(f"::warning::run {run_id} returned a non-zip logs payload")
+                return "empty"
+
+        written = 0
+        failures = []
+        base = root if folder in ("", ".") else os.path.realpath(os.path.join(root, folder))
+        if base != root and not base.startswith(root + os.sep):
+            raise SystemExit("folder must stay inside the workspace")
+        workflows_root = os.path.join(base, "github-workflows")
+        for repo in repositories:
+            owner = repo.get("owner") or ""
+            name = repo.get("name") or ""
+            repo_id = repo.get("id")
+            org_id = repo.get("org")
+            if not owner or not name or not repo_id or not org_id:
+                continue
+            if not str(repo_id).isdigit() or not str(org_id).isdigit():
+                continue
+            try:
+                status, runs = list_runs(owner, name)
+            except SystemExit as error:
+                failures.append(str(error))
+                continue
+            if status in (403, 404):
+                print(f"::warning::repository {repo_id}: HTTP {status}")
+                continue
+            kept = existing_runs(workflows_root, repo_id)
+            ordered = []
+            seen = set()
+            for run in sorted(runs, key=lambda item: bound(item.get("created_at") or ""), reverse=True):
+                run_id = str(run.get("id") or "")
+                if not run_id or run_id in seen:
+                    continue
+                seen.add(run_id)
+                ordered.append(run)
+            candidates = {}
+            for run in ordered:
+                candidates[str(run["id"])] = (bound(run.get("created_at") or ""), run)
+            for run_id, path in kept.items():
+                try:
+                    meta_path = os.path.join(path, "run.json")
+                    stay_inside(meta_path)
+                    meta = json.load(open(meta_path))
+                except Exception:
+                    meta = {"id": int(run_id) if run_id.isdigit() else run_id, "created_at": ""}
+                created = bound(meta.get("created_at") or "")
+                if created and not in_window(created):
+                    continue
+                if run_id not in candidates:
+                    candidates[run_id] = (created, None)
+            selected = sorted(candidates.items(), key=lambda item: item[1][0], reverse=True)[:max_runs]
+            selected_ids = {run_id for run_id, _item in selected}
+            for run_id, path in kept.items():
+                if run_id not in selected_ids:
+                    remove_tree(path)
+            new_runs = []
+            for run_id, (_created, run) in selected:
+                if run is None:
+                    continue
+                dest = kept.get(run_id)
+                if dest and os.path.isfile(os.path.join(dest, "run.json")):
+                    try:
+                        meta_path = os.path.join(dest, "run.json")
+                        stay_inside(meta_path)
+                        logs_status = json.load(open(meta_path)).get("logs")
+                    except Exception:
+                        logs_status = ""
+                    if logs_status in ("downloaded", "empty", "expired"):
+                        continue
+                new_runs.append(run)
+            for run in new_runs:
+                run_id = str(run["id"])
+                workflow_key = workflow_key_of(run)
+                dest = os.path.join(workflows_root, workflow_key, run_id)
+                ensure_dir(dest)
+                content, filename, source = workflow_file(owner, name, run, workflows_root, workflow_key, repo_id)
+                if content is not None:
+                    write_bytes(os.path.join(dest, filename), content)
+                logs_status = download_logs(owner, name, run_id, dest)
+                if logs_status == "retry":
+                    failures.append(f"run {run_id} logs were not downloaded")
+                    continue
+                record = {
+                    "id": run.get("id"),
+                    "repo": int(repo_id) if str(repo_id).isdigit() else repo_id,
+                    "name": run.get("name"),
+                    "path": run.get("path"),
+                    "event": run.get("event"),
+                    "status": run.get("status"),
+                    "conclusion": run.get("conclusion"),
+                    "head_branch": run.get("head_branch"),
+                    "head_sha": run.get("head_sha"),
+                    "@timestamp": int(datetime.fromisoformat(run["created_at"].replace("Z", "+00:00")).timestamp() * 1000) if run.get("created_at") else None,
+                    "created_at": run.get("created_at"),
+                    "updated_at": run.get("updated_at"),
+                    "run_number": run.get("run_number"),
+                    "display_title": run.get("display_title"),
+                    "actor": actor_of(run.get("actor")),
+                    "logs": logs_status,
+                    "workflow_file": filename,
+                    "workflow_source": source,
+                }
+                write_text(os.path.join(dest, "run.json"), json.dumps(record, indent=2) + "\n")
+                written += 1
+                print(f"run github-workflows/{workflow_key}/{run_id} repo={repo_id} logs={logs_status} workflow={source}")
+
+        for value in found.values():
+            masked = value.decode("utf-8", "replace").replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+            print(f"::add-mask::{masked}")
+        for digest in sorted(found):
+            print(f"secret {digest}")
+        if output:
+            with open(output, "a") as handle:
+                handle.write(f"count={written}\n")
+                handle.write(f"secrets={len(found)}\n")
+        print(f"{len(repositories)} repositories, {written} runs stored, {len(found)} secrets masked")
+        if failures:
+            raise SystemExit("\n".join(failures))
+        PY

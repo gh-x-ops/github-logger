@@ -1,0 +1,153 @@
+name: Flat participation
+description: Weekly commit counts for all contributors and for the owner. Writes github-repos/{repoId}/participation.jsonl and does not commit.
+author: gh-x-ops
+
+branding:
+  icon: activity
+  color: gray-dark
+
+inputs:
+  app-id:
+    description: The GitHub App ID.
+    required: true
+  installation-id:
+    description: Installation to read with.
+    required: true
+  token-endpoint:
+    description: Token exchange endpoint.
+    required: false
+    default: https://github-app-store.vercel.app/api/token
+  audience:
+    description: '`aud` of the OIDC token. Defaults to the token endpoint origin.'
+    required: false
+    default: ''
+  repositories:
+    description: JSON array from the repositories action.
+    required: true
+  folder:
+    description: Folder the data is written to, relative to the workspace.
+    required: false
+    default: .
+
+runs:
+  using: composite
+  steps:
+    - uses: $/nodejs
+      env:
+        REPOSITORIES: ${{ inputs.repositories }}
+        FOLDER: ${{ inputs.folder }}
+      with:
+        app-id: ${{ inputs.app-id }}
+        installation-id: ${{ inputs.installation-id }}
+        token-endpoint: ${{ inputs.token-endpoint }}
+        audience: ${{ inputs.audience }}
+        run: |
+          const fs = require("fs");
+          const path = require("path");
+          const stayInside = (base, target) => {
+            const baseReal = fs.realpathSync(base);
+            const lexical = path.resolve(target);
+            if (lexical !== baseReal && !lexical.startsWith(baseReal + path.sep)) throw new Error("path must stay inside the workspace");
+            let current = baseReal;
+            const relative = path.relative(baseReal, lexical);
+            if (relative.startsWith("..") || path.isAbsolute(relative)) throw new Error("path must stay inside the workspace");
+            for (const part of relative.split(path.sep)) {
+              if (!part || part === ".") continue;
+              if (part === "..") throw new Error("path must stay inside the workspace");
+              current = path.join(current, part);
+              try {
+                if (fs.lstatSync(current).isSymbolicLink()) throw new Error("symlinks are not allowed");
+              } catch (error) {
+                if (error && error.code === "ENOENT") break;
+                throw error;
+              }
+            }
+            return target;
+          };
+          const writeInside = (file, text) => {
+            stayInside(workspace, file);
+            fs.mkdirSync(path.dirname(file), { recursive: true });
+            stayInside(workspace, path.dirname(file));
+            if (fs.existsSync(file)) stayInside(workspace, file);
+            fs.writeFileSync(file, text);
+          };
+          const repositories = JSON.parse(process.env.REPOSITORIES || "[]");
+          const workspace = fs.realpathSync(path.resolve(process.env.GITHUB_WORKSPACE || process.cwd()));
+          const folder = process.env.FOLDER;
+          const rootDir = path.resolve(workspace, folder && folder !== "." ? folder : ".");
+          stayInside(workspace, rootDir);
+          const base = (repo) => {
+            const id = String(repo.id);
+            if (!/^\d+$/.test(id)) throw new Error("repository id must be numeric");
+            return path.join(rootDir, "github-repos", id);
+          };
+          const iso = (unix) => (unix ? new Date(unix * 1000).toISOString().replace(/\.\d{3}Z$/, "Z") : "");
+          const read = (file) => {
+            stayInside(workspace, file);
+            if (!fs.existsSync(file)) return [];
+            if (fs.lstatSync(file).isSymbolicLink()) throw new Error("symlinks are not allowed");
+            return fs.readFileSync(file, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line));
+          };
+          const blank = (row) => !Object.values(row).some((value) => value != null && value !== "" && value !== 0 && !(Array.isArray(value) && value.length === 0));
+          const merge = (file, incoming, keyOf, timeOf, options = {}) => {
+            const byKey = new Map();
+            for (const row of options.replace ? [] : read(file)) {
+              const key = keyOf(row);
+              if (key) byKey.set(key, row);
+            }
+            for (const row of incoming) {
+              const key = keyOf(row);
+              if (!key || blank(row)) continue;
+              if (byKey.has(key)) {
+                if (options.combine) byKey.set(key, options.combine(byKey.get(key), row));
+                else if (!options.keep) byKey.set(key, row);
+              } else {
+                byKey.set(key, row);
+              }
+            }
+            const rows = [...byKey.values()].sort((left, right) => {
+              const a = (timeOf && timeOf(left)) || "\uffff";
+              const b = (timeOf && timeOf(right)) || "\uffff";
+              return a === b ? keyOf(left).localeCompare(keyOf(right)) : a.localeCompare(b);
+            });
+            if (!rows.length) return 0;
+            writeInside(file, rows.map((row) => JSON.stringify(row)).join("\n") + "\n");
+            return rows.length;
+          };
+          const stats = async (route, parameters) => {
+            for (let attempt = 0; attempt < 4; attempt += 1) {
+              const response = await octokit.request(route, parameters);
+              if (response.status !== 202) return response.data;
+              await new Promise((resolve) => setTimeout(resolve, 3000));
+            }
+            return null;
+          };
+          const failures = [];
+          let written = 0;
+
+          const collect = async (repo) => {
+            const data = await stats("GET /repos/{owner}/{repo}/stats/participation", { owner: repo.owner, repo: repo.name });
+            const length = Math.max(data?.all?.length ?? 0, data?.owner?.length ?? 0);
+            const now = new Date();
+            const midnight = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()) / 1000;
+            const latest = midnight - new Date(midnight * 1000).getUTCDay() * 86400;
+            const rows = ["all", "owner"].flatMap((series) =>
+              (data?.[series] ?? []).flatMap((count, index) => {
+                const week = latest - (length - 1 - index) * 7 * 86400;
+                return count ? [{ "@timestamp": week * 1000, series, index, timestamp: week, count }] : [];
+              }),
+            );
+            return { file: path.join(base(repo), "participation.jsonl"), rows, keyOf: (row) => `${row.series}\0${row["@timestamp"]}`, timeOf: (row) => String(row["@timestamp"] ?? "") };
+          };
+
+          for (const repo of repositories) {
+            try {
+              const item = await collect(repo);
+              written += merge(item.file, item.rows, item.keyOf, item.timeOf, item.options);
+            } catch (error) {
+              if ([403, 404, 409, 422, 451].includes(error.status)) core.warning(`repository ${repo.id}: HTTP ${error.status}`);
+              else failures.push(`repository ${repo.id}: ${error.message}`);
+            }
+          }
+          core.info(`${repositories.length} repositories, ${written} rows stored`);
+          if (failures.length) core.setFailed(failures.join("\n"));

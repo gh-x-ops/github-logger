@@ -1,0 +1,215 @@
+name: Flat events
+description: The latest 300 repository events. Actors are stored by id only (including bots). Org and repo ids are implied by the folder path and omitted from each row. Writes github-repos/{repoId}/events.jsonl and does not commit.
+author: gh-x-ops
+
+branding:
+  icon: activity
+  color: gray-dark
+
+inputs:
+  app-id:
+    description: The GitHub App ID.
+    required: true
+  installation-id:
+    description: Installation to read with.
+    required: true
+  token-endpoint:
+    description: Token exchange endpoint.
+    required: false
+    default: https://github-app-store.vercel.app/api/token
+  audience:
+    description: '`aud` of the OIDC token. Defaults to the token endpoint origin.'
+    required: false
+    default: ''
+  repositories:
+    description: JSON array from the repositories action.
+    required: true
+  folder:
+    description: Folder the data is written to, relative to the workspace.
+    required: false
+    default: .
+  min:
+    description: Optional lower bound on event created_at (YYYY-MM-DD or ISO). Share via .git-store.yaml window.min.
+    required: false
+    default: ""
+  max:
+    description: Optional upper bound on event created_at (YYYY-MM-DD or ISO).
+    required: false
+    default: ""
+
+runs:
+  using: composite
+  steps:
+    - uses: $/nodejs
+      env:
+        REPOSITORIES: ${{ inputs.repositories }}
+        FOLDER: ${{ inputs.folder }}
+        INPUT_MIN: ${{ inputs.min }}
+        INPUT_MAX: ${{ inputs.max }}
+      with:
+        app-id: ${{ inputs.app-id }}
+        installation-id: ${{ inputs.installation-id }}
+        token-endpoint: ${{ inputs.token-endpoint }}
+        audience: ${{ inputs.audience }}
+        run: |
+          const fs = require("fs");
+          const path = require("path");
+          const stayInside = (base, target) => {
+            const baseReal = fs.realpathSync(base);
+            const lexical = path.resolve(target);
+            if (lexical !== baseReal && !lexical.startsWith(baseReal + path.sep)) throw new Error("path must stay inside the workspace");
+            let current = baseReal;
+            const relative = path.relative(baseReal, lexical);
+            if (relative.startsWith("..") || path.isAbsolute(relative)) throw new Error("path must stay inside the workspace");
+            for (const part of relative.split(path.sep)) {
+              if (!part || part === ".") continue;
+              if (part === "..") throw new Error("path must stay inside the workspace");
+              current = path.join(current, part);
+              try {
+                if (fs.lstatSync(current).isSymbolicLink()) throw new Error("symlinks are not allowed");
+              } catch (error) {
+                if (error && error.code === "ENOENT") break;
+                throw error;
+              }
+            }
+            return target;
+          };
+          const writeInside = (file, text) => {
+            stayInside(workspace, file);
+            fs.mkdirSync(path.dirname(file), { recursive: true });
+            stayInside(workspace, path.dirname(file));
+            if (fs.existsSync(file)) stayInside(workspace, file);
+            fs.writeFileSync(file, text);
+          };
+          const repositories = JSON.parse(process.env.REPOSITORIES || "[]");
+          const workspace = fs.realpathSync(path.resolve(process.env.GITHUB_WORKSPACE || process.cwd()));
+          const folder = process.env.FOLDER;
+          const rootDir = path.resolve(workspace, folder && folder !== "." ? folder : ".");
+          stayInside(workspace, rootDir);
+          const base = (repo) => {
+            const id = String(repo.id);
+            if (!/^\d+$/.test(id)) throw new Error("repository id must be numeric");
+            return path.join(rootDir, "github-repos", id);
+          };
+          const bound = (value, endOfDay = false) => {
+            const text = String(value || "").trim();
+            if (!text) return "";
+            if (/^\d{4}-\d{2}-\d{2}$/.test(text)) return text + (endOfDay ? "T23:59:59Z" : "T00:00:00Z");
+            if (text.endsWith("Z") || /[+-]\d{2}:\d{2}$/.test(text)) return text;
+            if (text.includes("T")) return text.endsWith("z") ? text.slice(0, -1) + "Z" : text + "Z";
+            return text;
+          };
+          const minCreated = bound(process.env.INPUT_MIN, false);
+          const maxCreated = bound(process.env.INPUT_MAX, true);
+          const inWindow = (created) => {
+            const stamp = created || "";
+            if (minCreated && stamp && stamp < minCreated) return false;
+            if (maxCreated && stamp && stamp > maxCreated) return false;
+            return true;
+          };
+          const iso = (unix) => (unix ? new Date(unix * 1000).toISOString().replace(/\.\d{3}Z$/, "Z") : "");
+          const read = (file) => {
+            stayInside(workspace, file);
+            if (!fs.existsSync(file)) return [];
+            if (fs.lstatSync(file).isSymbolicLink()) throw new Error("symlinks are not allowed");
+            return fs.readFileSync(file, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line));
+          };
+          const blank = (row) => !Object.values(row).some((value) => value != null && value !== "" && value !== 0 && !(Array.isArray(value) && value.length === 0));
+          const merge = (file, incoming, keyOf, timeOf, options = {}) => {
+            const byKey = new Map();
+            for (const row of options.replace ? [] : read(file)) {
+              const key = keyOf(row);
+              if (key) byKey.set(key, row);
+            }
+            for (const row of incoming) {
+              const key = keyOf(row);
+              if (!key || blank(row)) continue;
+              if (byKey.has(key)) {
+                if (options.combine) byKey.set(key, options.combine(byKey.get(key), row));
+                else if (!options.keep) byKey.set(key, row);
+              } else {
+                byKey.set(key, row);
+              }
+            }
+            const rows = [...byKey.values()].sort((left, right) => {
+              const a = (timeOf && timeOf(left)) || "\uffff";
+              const b = (timeOf && timeOf(right)) || "\uffff";
+              return a === b ? keyOf(left).localeCompare(keyOf(right)) : a.localeCompare(b);
+            });
+            if (!rows.length) return 0;
+            writeInside(file, rows.map((row) => JSON.stringify(row)).join("\n") + "\n");
+            return rows.length;
+          };
+          const stats = async (route, parameters) => {
+            for (let attempt = 0; attempt < 4; attempt += 1) {
+              const response = await octokit.request(route, parameters);
+              if (response.status !== 202) return response.data;
+              await new Promise((resolve) => setTimeout(resolve, 3000));
+            }
+            return null;
+          };
+          const failures = [];
+          let written = 0;
+
+          const clean = (value) => {
+            if (Array.isArray(value)) return value.map(clean);
+            if (!value || typeof value !== "object") return value;
+            if (typeof value.login === "string") {
+              return { id: value.id, type: value.type };
+            }
+            if (typeof value.email === "string" && typeof value.name === "string") return {};
+            const entries = Object.entries(value)
+              .filter(([key]) => !/url$/i.test(key) && key !== "full_name" && key !== "node_id" && key !== "login" && key !== "name")
+              .map(([key, item]) => [key, (key === "repo" || key === "repository") && item && typeof item === "object" && item.id != null ? String(item.id) : clean(item)]);
+            return Object.fromEntries(entries);
+          };
+          const actorOf = (actor) => String(actor?.id ?? "");
+          const collect = async (repo) => {
+            const rows = [];
+            const seen = new Set();
+            for (let page = 1; page <= 3 && rows.length < 300; page += 1) {
+              const { data } = await octokit.rest.activity.listRepoEvents({ owner: repo.owner, repo: repo.name, per_page: 100, page });
+              if (!data.length) break;
+              for (const event of data) {
+                if (seen.has(event.id)) continue;
+                seen.add(event.id);
+                if (!inWindow(event.created_at || "")) continue;
+                rows.push({
+                  "@timestamp": Date.parse(event.created_at),
+                  created_at: event.created_at,
+                  type: event.type,
+                  payload: clean(event.payload),
+                  id: event.id,
+                  public: event.public,
+                  actor: actorOf(event.actor),
+                });
+              }
+            }
+            const file = path.join(base(repo), "events.jsonl");
+            const stored = read(file).map((row) => {
+              const { org, repo: repoField, ...rest } = row;
+              let actor = rest.actor;
+              if (typeof actor === "string" && /\[bot\]$/i.test(actor)) actor = "";
+              else actor = String(actor ?? "");
+              const created = rest.created_at || "";
+              const stamp = typeof rest["@timestamp"] === "number" ? rest["@timestamp"] : Date.parse(created);
+              return { ...rest, "@timestamp": stamp, created_at: created, actor, payload: clean(rest.payload) };
+            }).filter((row) => inWindow(row.created_at || ""));
+            const ids = new Set(stored.map((row) => String(row.id)));
+            const combined = [...stored, ...rows.filter((row) => !ids.has(String(row.id)))]
+              .sort((left, right) => Number(left["@timestamp"]) - Number(right["@timestamp"]))
+              .slice(-300);
+            return { file, rows: combined, keyOf: (row) => String(row.id ?? ""), timeOf: (row) => String(row["@timestamp"] ?? ""), options: { replace: true } };
+          };
+
+          for (const repo of repositories) {
+            try {
+              const item = await collect(repo);
+              written += merge(item.file, item.rows, item.keyOf, item.timeOf, item.options);
+            } catch (error) {
+              if ([403, 404, 409, 422, 451].includes(error.status)) core.warning(`repository ${repo.id}: HTTP ${error.status}`);
+              else failures.push(`repository ${repo.id}: ${error.message}`);
+            }
+          }
+          core.info(`${repositories.length} repositories, ${written} rows stored`);
+          if (failures.length) core.setFailed(failures.join("\n"));

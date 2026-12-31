@@ -1,0 +1,76 @@
+name: Flat repositories
+description: List the repositories an installation can read as JSON with the repository id, the owner id and the names needed to call the API. Pass the result to the per-type actions.
+author: gh-x-ops
+
+branding:
+  icon: list
+  color: gray-dark
+
+inputs:
+  app-id:
+    description: The GitHub App ID.
+    required: true
+  installation-id:
+    description: Installation to read with.
+    required: true
+  token-endpoint:
+    description: Token exchange endpoint.
+    required: false
+    default: https://github-app-store.vercel.app/api/token
+  audience:
+    description: '`aud` of the OIDC token. Defaults to the token endpoint origin.'
+    required: false
+    default: ''
+
+outputs:
+  repositories:
+    description: 'JSON array of {id, org, owner, name}. `org` is the owner id.'
+    value: ${{ steps.split.outputs.repositories }}
+  org:
+    description: Owner id of the installation account, empty when it has no repositories.
+    value: ${{ steps.split.outputs.org }}
+  login:
+    description: Owner login of the installation account.
+    value: ${{ steps.split.outputs.login }}
+  type:
+    description: Owner type, Organization or User.
+    value: ${{ steps.split.outputs.type }}
+  count:
+    description: Number of repositories.
+    value: ${{ steps.split.outputs.count }}
+
+runs:
+  using: composite
+  steps:
+    - id: list
+      uses: $/nodejs
+      with:
+        app-id: ${{ inputs.app-id }}
+        installation-id: ${{ inputs.installation-id }}
+        token-endpoint: ${{ inputs.token-endpoint }}
+        audience: ${{ inputs.audience }}
+        run: |
+          const repos = await octokit.paginate("GET /installation/repositories", { per_page: 100 });
+          const owner = repos[0]?.owner;
+          return {
+            org: owner?.id ?? "",
+            login: owner?.login ?? "",
+            type: owner?.type ?? "",
+            repositories: repos
+              .filter((repo) => !repo.disabled)
+              .map((repo) => ({ id: repo.id, org: repo.owner.id, owner: repo.owner.login, name: repo.name })),
+          };
+
+    - id: split
+      shell: bash
+      env:
+        RESULT: ${{ steps.list.outputs.result }}
+      run: |
+        set -euo pipefail
+        {
+          echo "repositories=$(jq -c '.repositories' <<<"$RESULT")"
+          echo "org=$(jq -r '.org' <<<"$RESULT")"
+          echo "login=$(jq -r '.login' <<<"$RESULT")"
+          echo "type=$(jq -r '.type' <<<"$RESULT")"
+          echo "count=$(jq '.repositories | length' <<<"$RESULT")"
+        } >> "$GITHUB_OUTPUT"

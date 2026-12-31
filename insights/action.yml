@@ -1,0 +1,274 @@
+name: Flat insights
+description: Organization API insights for the last 30 days. People are stored by id, never by login. Apps keep their names. Writes github-orgs/{orgId}/insights/window|subject-stats|time-stats|{actor}-time|routes and does not commit.
+author: gh-x-ops
+
+branding:
+  icon: bar-chart-2
+  color: gray-dark
+
+inputs:
+  app-id:
+    description: The GitHub App ID.
+    required: true
+  installation-id:
+    description: Installation to read with. Only organization installations have insights.
+    required: true
+  token-endpoint:
+    description: Token exchange endpoint.
+    required: false
+    default: https://github-app-store.vercel.app/api/token
+  audience:
+    description: '`aud` of the OIDC token. Defaults to the token endpoint origin.'
+    required: false
+    default: ''
+  folder:
+    description: Folder the data is written to, relative to the workspace.
+    required: false
+    default: .
+  days:
+    description: Length of the window in days when min/max are unset.
+    required: false
+    default: "30"
+  min:
+    description: Optional lower bound (YYYY-MM-DD or ISO). Prefer .git-store.yaml window.min via the window action.
+    required: false
+    default: ""
+  max:
+    description: Optional upper bound (YYYY-MM-DD or ISO).
+    required: false
+    default: ""
+
+runs:
+  using: composite
+  steps:
+    - uses: $/nodejs
+      env:
+        FOLDER: ${{ inputs.folder }}
+        DAYS: ${{ inputs.days }}
+        INPUT_MIN: ${{ inputs.min }}
+        INPUT_MAX: ${{ inputs.max }}
+      with:
+        app-id: ${{ inputs.app-id }}
+        installation-id: ${{ inputs.installation-id }}
+        token-endpoint: ${{ inputs.token-endpoint }}
+        audience: ${{ inputs.audience }}
+        run: |
+          const fs = require("fs");
+          const path = require("path");
+          const stayInside = (base, target) => {
+            const baseReal = fs.realpathSync(base);
+            const lexical = path.resolve(target);
+            if (lexical !== baseReal && !lexical.startsWith(baseReal + path.sep)) throw new Error("path must stay inside the workspace");
+            let current = baseReal;
+            const relative = path.relative(baseReal, lexical);
+            if (relative.startsWith("..") || path.isAbsolute(relative)) throw new Error("path must stay inside the workspace");
+            for (const part of relative.split(path.sep)) {
+              if (!part || part === ".") continue;
+              if (part === "..") throw new Error("path must stay inside the workspace");
+              current = path.join(current, part);
+              try {
+                if (fs.lstatSync(current).isSymbolicLink()) throw new Error("symlinks are not allowed");
+              } catch (error) {
+                if (error && error.code === "ENOENT") break;
+                throw error;
+              }
+            }
+            return target;
+          };
+          const writeInside = (file, text) => {
+            stayInside(workspace, file);
+            fs.mkdirSync(path.dirname(file), { recursive: true });
+            stayInside(workspace, path.dirname(file));
+            if (fs.existsSync(file)) stayInside(workspace, file);
+            fs.writeFileSync(file, text);
+          };
+          const workspace = fs.realpathSync(path.resolve(process.env.GITHUB_WORKSPACE || process.cwd()));
+          const folderName = process.env.FOLDER || ".";
+          const folder = path.resolve(workspace, folderName);
+          stayInside(workspace, folder);
+          const days = Number(process.env.DAYS) || 30;
+          const APPS = new Set(["installation", "oauth_app", "github_app_user_to_server"]);
+          const ACTORS = new Set([...APPS, "classic_pat", "fine_grained_pat"]);
+          const PEOPLE = new Set(["user", "User"]);
+          const read = (file) => {
+            stayInside(workspace, file);
+            if (!fs.existsSync(file)) return [];
+            if (fs.lstatSync(file).isSymbolicLink()) throw new Error("symlinks are not allowed");
+            return fs.readFileSync(file, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line));
+          };
+          const blank = (row) => !Object.values(row).some((value) => value != null && value !== "" && value !== 0 && !(Array.isArray(value) && value.length === 0));
+          const merge = (file, incoming, keyOf, timeOf, keep) => {
+            const byKey = new Map();
+            for (const row of read(file)) {
+              const key = keyOf(row);
+              if (key) byKey.set(key, row);
+            }
+            for (const row of incoming) {
+              const key = keyOf(row);
+              if (!key || blank(row) || (keep && byKey.has(key))) continue;
+              byKey.set(key, row);
+            }
+            const rows = [...byKey.values()].sort((left, right) => {
+              const a = (timeOf && timeOf(left)) || "\uffff";
+              const b = (timeOf && timeOf(right)) || "\uffff";
+              return a === b ? keyOf(left).localeCompare(keyOf(right)) : a.localeCompare(b);
+            });
+            if (!rows.length) return;
+            writeInside(file, rows.map((row) => JSON.stringify(row)).join("\n") + "\n");
+          };
+          const stamp = (time) => new Date(time).toISOString().replace(/\.\d{3}Z$/, "Z");
+          const bound = (value, endOfDay = false) => {
+            const text = String(value || "").trim();
+            if (!text) return "";
+            if (/^\d{4}-\d{2}-\d{2}$/.test(text)) return text + (endOfDay ? "T23:59:59Z" : "T00:00:00Z");
+            if (text.endsWith("Z") || /[+-]\d{2}:\d{2}$/.test(text)) return text;
+            if (text.includes("T")) return text.endsWith("z") ? text.slice(0, -1) + "Z" : text + "Z";
+            return text;
+          };
+
+          const { data: installed } = await octokit.request("GET /installation/repositories", { per_page: 1 });
+          const owner = installed.repositories[0]?.owner;
+          if (!owner || owner.type !== "Organization") {
+            core.notice("Installation account is not an organization, no insights to read.");
+            return;
+          }
+          if (!/^\d+$/.test(String(owner.id))) throw new Error("organization id must be numeric");
+          const org = owner.login;
+          const prefix = path.join(folder, "github-orgs", String(owner.id), "insights");
+          const min = bound(process.env.INPUT_MIN, false) || stamp(Date.now() - days * 86400 * 1000);
+          const max = bound(process.env.INPUT_MAX, true) || stamp(Date.now() - 1000);
+          // GitHub org insights rejects ranges longer than 30 days.
+          const span = 30 * 86400 * 1000;
+          const windows = [];
+          let startMs = Date.parse(min);
+          const endMs = Date.parse(max);
+          if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || startMs > endMs) {
+            core.setFailed(`Invalid insights window ${min} .. ${max}`);
+            return;
+          }
+          while (startMs <= endMs) {
+            const stopMs = Math.min(startMs + span - 1000, endMs);
+            windows.push({ min: stamp(startMs), max: stamp(stopMs) });
+            startMs = stopMs + 1000;
+          }
+          if (windows.length > 1) core.info(`Insights window split into ${windows.length} requests of at most 30 days`);
+          const request = (route, window, parameters = {}) => octokit.request(route, { org, min_timestamp: window.min, max_timestamp: window.max, ...parameters });
+          const records = (body) => (Array.isArray(body) ? body.filter((item) => item && typeof item === "object") : []);
+          const pages = async (route, parameters = {}) => {
+            const rows = [];
+            for (const window of windows) {
+              for (let page = 1; page <= 30; page += 1) {
+                const response = await request(route, window, { ...parameters, per_page: 100, page });
+                const batch = records(response.data);
+                rows.push(...batch);
+                if (response.status !== 200 || batch.length < 100) break;
+              }
+            }
+            return rows;
+          };
+          const later = (left, right) => {
+            if (!left) return right ?? null;
+            if (!right) return left;
+            return left > right ? left : right;
+          };
+          const sumTime = (rows) => {
+            const byKey = new Map();
+            for (const row of rows) {
+              const key = row.timestamp ?? "";
+              if (!key) continue;
+              const prev = byKey.get(key);
+              if (!prev) {
+                byKey.set(key, { "@timestamp": Date.parse(row.timestamp), ...row });
+                continue;
+              }
+              byKey.set(key, {
+                ...prev,
+                ...row,
+                "@timestamp": Date.parse(row.timestamp),
+                total_request_count: (Number(prev.total_request_count) || 0) + (Number(row.total_request_count) || 0),
+                rate_limited_request_count: (Number(prev.rate_limited_request_count) || 0) + (Number(row.rate_limited_request_count) || 0),
+              });
+            }
+            return [...byKey.values()];
+          };
+          const sumBy = (rows, keyOf) => {
+            const byKey = new Map();
+            for (const row of rows) {
+              const key = keyOf(row);
+              if (!key) continue;
+              const prev = byKey.get(key);
+              if (!prev) {
+                byKey.set(key, { ...row });
+                continue;
+              }
+              byKey.set(key, {
+                ...prev,
+                ...row,
+                total_request_count: (Number(prev.total_request_count) || 0) + (Number(row.total_request_count) || 0),
+                rate_limited_request_count: (Number(prev.rate_limited_request_count) || 0) + (Number(row.rate_limited_request_count) || 0),
+                last_request_timestamp: later(prev.last_request_timestamp, row.last_request_timestamp),
+                last_rate_limited_timestamp: later(prev.last_rate_limited_timestamp, row.last_rate_limited_timestamp),
+              });
+            }
+            return [...byKey.values()];
+          };
+
+          try {
+            await request("GET /orgs/{org}/insights/api/summary-stats", windows[windows.length - 1]);
+          } catch (error) {
+            if ([403, 404].includes(error.status)) {
+              core.warning(`Insights are not available for organization ${owner.id}: HTTP ${error.status}`);
+              return;
+            }
+            throw error;
+          }
+
+          merge(path.join(prefix, "window.jsonl"), [{ min, max }], (row) => `${row.min}\0${row.max}`, undefined, true);
+
+          const subjects = sumBy(await pages("GET /orgs/{org}/insights/api/subject-stats"), (row) => `${row.subject_type}\0${row.subject_id}`);
+          const named = subjects.map((row) => (PEOPLE.has(row.subject_type) ? { ...row, subject_name: String(row.subject_id) } : row));
+          merge(path.join(prefix, "subject-stats.jsonl"), named, (row) => `${row.subject_type}\0${row.subject_id}`, (row) => row.last_request_timestamp);
+
+          const found = new Map();
+          const add = (type, id, name) => {
+            if (!ACTORS.has(type) || !id) return;
+            const key = `${type}:${id}`;
+            if (found.has(key)) return;
+            const readable = APPS.has(type) ? String(name || "").replace(/[^A-Za-z0-9._-]+/g, "_").slice(0, 80) : "";
+            found.set(key, { type, id, name: readable || String(id) });
+          };
+          for (const subject of subjects) {
+            if (PEOPLE.has(subject.subject_type) && subject.subject_id > 0) {
+              const stats = await pages("GET /orgs/{org}/insights/api/user-stats/{user_id}", { user_id: subject.subject_id });
+              for (const item of stats) add(item.actor_type, item.actor_id, item.actor_name);
+            } else {
+              add(subject.subject_type, subject.subject_id, subject.subject_name);
+            }
+          }
+
+          const timeRows = [];
+          for (const window of windows) {
+            const time = await request("GET /orgs/{org}/insights/api/time-stats", window, { timestamp_increment: "1d" });
+            timeRows.push(...records(time.data));
+          }
+          merge(path.join(prefix, "time-stats.jsonl"), sumTime(timeRows), (row) => row.timestamp ?? "", (row) => row.timestamp);
+
+          const actors = [...found.values()];
+          const labels = new Map();
+          for (const actor of actors) {
+            const label = `${String(actor.type || "").replace(/[^A-Za-z0-9._-]+/g, "_")}-${String(actor.name || "").replace(/[^A-Za-z0-9._-]+/g, "_")}`;
+            labels.set(label, (labels.get(label) ?? 0) + 1);
+          }
+          for (const actor of actors) {
+            const label = `${String(actor.type || "").replace(/[^A-Za-z0-9._-]+/g, "_")}-${String(actor.name || "").replace(/[^A-Za-z0-9._-]+/g, "_")}`;
+            const file = labels.get(label) > 1 ? path.join(prefix, `${label}-${actor.id}`) : path.join(prefix, label);
+            const series = [];
+            for (const window of windows) {
+              const response = await request("GET /orgs/{org}/insights/api/time-stats/{actor_type}/{actor_id}", window, { actor_type: actor.type, actor_id: actor.id, timestamp_increment: "1d" });
+              series.push(...records(response.data));
+            }
+            const routes = sumBy(await pages("GET /orgs/{org}/insights/api/route-stats/{actor_type}/{actor_id}", { actor_type: actor.type, actor_id: actor.id }), (row) => `${row.http_method}\0${row.api_route}`);
+            merge(`${file}-time.jsonl`, sumTime(series), (row) => row.timestamp ?? "", (row) => row.timestamp);
+            merge(`${file}-routes.jsonl`, routes, (row) => `${row.http_method}\0${row.api_route}`, (row) => row.last_request_timestamp);
+          }
+          core.info(`${subjects.length} subjects, ${actors.length} actors`);

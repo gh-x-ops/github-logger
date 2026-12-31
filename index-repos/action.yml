@@ -1,0 +1,127 @@
+name: Index GitHub orgs and repos
+description: Write github-orgs/{orgId}/index.json (org name), github-orgs/{orgId}/repos.jsonl, and github-repos/{repoId}/index.json (repo name + org meta). Does not commit.
+author: gh-x-ops
+
+branding:
+  icon: list
+  color: gray-dark
+
+inputs:
+  repositories:
+    description: JSON array from the repositories action (`id`, `org`, `owner`, `name`).
+    required: true
+
+outputs:
+  orgs:
+    description: Number of org indexes written or updated.
+    value: ${{ steps.index.outputs.orgs }}
+  repos:
+    description: Number of repository indexes written or updated.
+    value: ${{ steps.index.outputs.repos }}
+
+runs:
+  using: composite
+  steps:
+    - id: index
+      shell: bash
+      env:
+        INPUT_REPOSITORIES: ${{ inputs.repositories }}
+      run: |
+        set -euo pipefail
+        python3 - "$GITHUB_WORKSPACE" <<'PY'
+        import json, os, sys
+        from pathlib import Path
+
+        root = Path(sys.argv[1]).resolve()
+        repositories = json.loads(os.environ.get("INPUT_REPOSITORIES") or "[]")
+        output = os.environ.get("GITHUB_OUTPUT")
+
+        def stay_inside(base, path):
+            base_real = Path(base).resolve()
+            target = Path(path)
+            lexical = target if target.is_absolute() else (base_real / target)
+            try:
+                relative = lexical.relative_to(base_real)
+            except ValueError:
+                raise SystemExit("path must stay inside the workspace")
+            current = base_real
+            for part in relative.parts:
+                if part in ("", "."):
+                    continue
+                if part == "..":
+                    raise SystemExit("path must stay inside the workspace")
+                current = current / part
+                if current.is_symlink():
+                    raise SystemExit("symlinks are not allowed")
+                if not current.exists():
+                    break
+            return target
+
+        def write_confined(base, path, text, binary=False):
+            target = stay_inside(base, path)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            stay_inside(base, target.parent)
+            if target.exists():
+                stay_inside(base, target)
+            if binary:
+                target.write_bytes(text)
+            else:
+                target.write_text(text)
+
+
+        def write_json(path: Path, value) -> None:
+            write_confined(root, path, json.dumps(value, indent=2, sort_keys=True) + "\n")
+
+        def read_jsonl(path: Path):
+            stay_inside(root, path)
+            if path.is_symlink() or not path.is_file():
+                return []
+            return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+
+        def write_jsonl(path: Path, rows) -> None:
+            write_confined(root, path, "".join(json.dumps(row, separators=(",", ":"), sort_keys=True) + "\n" for row in rows))
+
+        by_org = {}
+        for repo in repositories:
+            repo_id = repo.get("id")
+            org_id = repo.get("org")
+            if repo_id is None or org_id is None:
+                continue
+            if not str(repo_id).isdigit() or not str(org_id).isdigit():
+                continue
+            row = {
+                "id": int(repo_id),
+                "org": int(org_id),
+                "owner": repo.get("owner") or "",
+                "name": repo.get("name") or "",
+            }
+            by_org.setdefault(str(org_id), []).append(row)
+
+            repo_index = root / "github-repos" / str(repo_id) / "index.json"
+            write_json(repo_index, row)
+            print(f"github-repos/{repo_id}/index.json")
+
+        org_count = 0
+        repo_count = 0
+        for org_id, incoming in sorted(by_org.items()):
+            org_dir = root / "github-orgs" / org_id
+            name = next((row.get("owner") or "" for row in incoming if row.get("owner")), "")
+            write_json(org_dir / "index.json", {"id": int(org_id) if org_id.isdigit() else org_id, "name": name})
+            print(f"github-orgs/{org_id}/index.json ({name})")
+
+            path = org_dir / "repos.jsonl"
+            by_id = {str(row.get("id")): row for row in read_jsonl(path) if row.get("id") is not None}
+            for row in incoming:
+                by_id[str(row["id"])] = row
+            rows = sorted(by_id.values(), key=lambda item: (str(item.get("name") or ""), str(item.get("id") or "")))
+            write_jsonl(path, rows)
+            org_count += 1
+            repo_count += len(rows)
+            print(f"github-orgs/{org_id}/repos.jsonl ({len(rows)} repos)")
+
+        if output:
+            with open(output, "a") as handle:
+                handle.write(f"orgs={org_count}\n")
+                handle.write(f"repos={repo_count}\n")
+        print(f"{org_count} orgs, {repo_count} repository indexes")
+        PY

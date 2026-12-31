@@ -1,0 +1,67 @@
+name: GitHub App Octokit script
+description: Exchange the workflow OIDC token for a GitHub App token and run a JavaScript snippet with an Octokit client. Redirects are refused, the token endpoint is allowlisted, and github-script is pinned.
+author: gh-x-ops
+
+branding:
+  icon: code
+  color: gray-dark
+
+inputs:
+  app-id:
+    description: The GitHub App ID.
+    required: true
+  installation-id:
+    description: Installation to issue the token for. Defaults to the installation on this repository.
+    required: false
+    default: ""
+  run:
+    description: Async JavaScript body. `octokit` (also `github`), `context`, `core`, `exec`, `glob`, `io` and `require` are available.
+    required: true
+  result-encoding:
+    description: How the returned value is encoded in the `result` output, `json` or `string`.
+    required: false
+    default: json
+  token-endpoint:
+    description: Token exchange endpoint. Must be https://github-app-store.vercel.app/api/token or https://github-app-manager.vercel.app/api/token.
+    required: false
+    default: https://github-app-store.vercel.app/api/token
+  audience:
+    description: '`aud` of the OIDC token. Defaults to the token endpoint origin.'
+    required: false
+    default: ""
+  permissions:
+    description: '`all` is accepted only when the matching workflow rule already grants every permission the installation has.'
+    required: false
+    default: ""
+  protection-bypass:
+    description: Optional Vercel protection bypass secret for preview deployments.
+    required: false
+    default: ""
+
+outputs:
+  result:
+    description: Value returned by the script.
+    value: ${{ steps.script.outputs.result }}
+  scope:
+    description: Granted permissions, space-separated as `name:level`.
+    value: ${{ steps.exchange.outputs.scope }}
+
+runs:
+  using: composite
+  steps:
+    - id: exchange
+      uses: $/token
+      with:
+        app-id: ${{ inputs.app-id }}
+        installation-id: ${{ inputs.installation-id }}
+        token-endpoint: ${{ inputs.token-endpoint }}
+        audience: ${{ inputs.audience }}
+        permissions: ${{ inputs.permissions }}
+        protection-bypass: ${{ inputs.protection-bypass }}
+
+    - id: script
+      uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd
+      with:
+        github-token: ${{ steps.exchange.outputs.access-token }}
+        result-encoding: ${{ inputs.result-encoding }}
+        script: ${{ inputs.run }}

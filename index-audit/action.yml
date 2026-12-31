@@ -1,0 +1,377 @@
+name: Index audit uploads
+description: Pull pending audit/security log uploads, index per repo into github-repos/{repoId}/audit.jsonl (skip org-only rows; no org/repo/actor login on rows), mark uploads complete. Does not commit.
+author: gh-x-ops
+
+branding:
+  icon: shield
+  color: gray-dark
+
+inputs:
+  app-id:
+    description: GitHub App ID used to authorize against the audit API (OIDC).
+    required: true
+  token-endpoint:
+    description: App-store base URL (token exchange origin). Audit API is on the same host.
+    required: false
+    default: https://github-app-store.vercel.app
+  audience:
+    description: OIDC audience for the app-store token exchange / audit API.
+    required: false
+    default: https://github-app-manager.vercel.app
+
+outputs:
+  uploads:
+    description: Number of pending uploads processed.
+    value: ${{ steps.index.outputs.uploads }}
+  rows:
+    description: Number of audit rows written or merged.
+    value: ${{ steps.index.outputs.rows }}
+
+runs:
+  using: composite
+  steps:
+    - id: index
+      shell: bash
+      env:
+        INPUT_APP_ID: ${{ inputs.app-id }}
+        INPUT_BASE: ${{ inputs.token-endpoint }}
+        INPUT_AUDIENCE: ${{ inputs.audience }}
+      run: |
+        set -euo pipefail
+        python3 - "$GITHUB_WORKSPACE" <<'PY'
+        import json, os, re, sys, urllib.error, urllib.parse, urllib.request
+        from pathlib import Path
+
+        root = Path(sys.argv[1]).resolve()
+        app_id = os.environ["INPUT_APP_ID"].strip()
+        base = os.environ["INPUT_BASE"].rstrip("/")
+        audience = os.environ["INPUT_AUDIENCE"].strip()
+        output = os.environ.get("GITHUB_OUTPUT")
+        allowed = {"github-app-store.vercel.app", "github-app-manager.vercel.app"}
+        parsed = urllib.parse.urlparse(base)
+        if (
+            parsed.scheme != "https"
+            or parsed.hostname not in allowed
+            or parsed.username
+            or parsed.password
+            or parsed.query
+            or parsed.fragment
+            or parsed.path not in ("", "/")
+        ):
+            raise SystemExit("token-endpoint must be an allowlisted https origin")
+        aud = urllib.parse.urlparse(audience)
+        if aud.scheme != "https" or aud.hostname not in allowed or aud.username or aud.password or aud.path not in ("", "/") or aud.query or aud.fragment:
+            raise SystemExit("audience must be an allowlisted https origin")
+        request_url = os.environ.get("ACTIONS_ID_TOKEN_REQUEST_URL") or ""
+        request_token = os.environ.get("ACTIONS_ID_TOKEN_REQUEST_TOKEN") or ""
+        if not request_url or not request_token:
+            raise SystemExit("No OIDC token available. Add permissions: id-token: write")
+        if urllib.parse.urlparse(request_url).scheme != "https":
+            raise SystemExit("OIDC token request URL must be https")
+
+        class NoRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, req, fp, code, msg, headers, newurl):
+                raise SystemExit("redirects are not allowed")
+
+        opener = urllib.request.build_opener(NoRedirect)
+        oidc_url = request_url + ("&" if "?" in request_url else "?") + "audience=" + urllib.parse.quote(audience)
+        oidc_req = urllib.request.Request(oidc_url, headers={"Authorization": f"Bearer {request_token}"})
+        with opener.open(oidc_req, timeout=30) as oidc_res:
+            oidc = json.loads(oidc_res.read().decode("utf-8")).get("value") or ""
+        if not oidc:
+            raise SystemExit("Failed to get an OIDC token from GitHub Actions")
+        print(f"::add-mask::{oidc}")
+
+        def api(method: str, path: str, raw=False):
+            url = f"{base}{path}"
+            if "app_id=" not in path:
+                sep = "&" if "?" in path else "?"
+                url = f"{url}{sep}app_id={urllib.parse.quote(app_id)}"
+            req = urllib.request.Request(
+                url,
+                method=method,
+                headers={
+                    "Authorization": f"Bearer {oidc}",
+                    "Accept": "application/json" if not raw else "*/*",
+                    "User-Agent": "github-logger-index-audit",
+                },
+            )
+            try:
+                with opener.open(req, timeout=120) as res:
+                    body = res.read()
+                    if raw:
+                        return res.status, body, dict(res.headers)
+                    return res.status, json.loads(body.decode("utf-8") or "{}"), dict(res.headers)
+            except urllib.error.HTTPError as error:
+                body = error.read()
+                if raw:
+                    return error.code, body, dict(error.headers)
+                try:
+                    parsed = json.loads(body.decode("utf-8") or "{}")
+                except Exception:
+                    parsed = {"error": body[:200].decode("utf-8", "replace")}
+                return error.code, parsed, dict(error.headers)
+
+        def read_jsonl(path: Path):
+            stay_inside(path)
+            if path.is_symlink() or not path.is_file():
+                return []
+            return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+
+        def stay_inside(path: Path):
+            target = Path(path)
+            lexical = target if target.is_absolute() else (root / target)
+            try:
+                relative = lexical.relative_to(root)
+            except ValueError:
+                raise SystemExit("path must stay inside the workspace")
+            current = root
+            for part in relative.parts:
+                if part in ("", "."):
+                    continue
+                if part == "..":
+                    raise SystemExit("path must stay inside the workspace")
+                current = current / part
+                if current.is_symlink():
+                    raise SystemExit("symlinks are not allowed")
+                if not current.exists():
+                    break
+            return target
+
+        def write_jsonl(path: Path, rows):
+            stay_inside(path)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            stay_inside(path.parent)
+            if path.exists():
+                stay_inside(path)
+            path.write_text("".join(json.dumps(row, separators=(",", ":"), sort_keys=True) + "\n" for row in rows))
+
+        def actor_of(row: dict):
+            for key in ("actor_id", "actor_ip", "user_id"):
+                if row.get(key) not in (None, ""):
+                    return str(row[key])
+            actor = row.get("actor")
+            if isinstance(actor, dict) and actor.get("id") is not None:
+                return str(actor["id"])
+            if isinstance(actor, (int, float)):
+                return str(int(actor))
+            if isinstance(actor, str) and actor.isdigit():
+                return actor
+            return ""
+
+        def stamp_of(row: dict):
+            # Audit exports already include @timestamp as unix milliseconds.
+            value = row.get("@timestamp", row.get("created_at"))
+            if value in (None, ""):
+                return ""
+            if isinstance(value, (int, float)):
+                n = int(value)
+                return n if n > 1e12 else n * 1000
+            text = str(value)
+            if text.isdigit():
+                n = int(text)
+                return n if n > 1e12 else n * 1000
+            from datetime import datetime
+            return int(datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp() * 1000)
+
+        def repo_id_of(row: dict, org_login: str):
+            for key in ("repo_id", "repository_id"):
+                if row.get(key) not in (None, ""):
+                    return str(row[key])
+            repo = row.get("repo") or row.get("repository")
+            if isinstance(repo, dict) and repo.get("id") is not None:
+                return str(repo["id"])
+            if isinstance(repo, (int, float)):
+                return str(int(repo))
+            if isinstance(repo, str) and repo.isdigit():
+                return repo
+            # name-only strings cannot be resolved here
+            return ""
+
+        def action_of(row: dict) -> str:
+            for key in ("action", "operation_type", "event", "type"):
+                if row.get(key):
+                    return str(row[key])
+            return ""
+
+        def row_id(row: dict, fallback: str) -> str:
+            for key in ("_document_id", "document_id", "id", "request_id", "external_identity_nameid"):
+                if row.get(key) not in (None, ""):
+                    return str(row[key])
+            basis = json.dumps(row, sort_keys=True, separators=(",", ":"))
+            import hashlib
+            return hashlib.sha256(f"{fallback}:{basis}".encode()).hexdigest()[:24]
+
+        def parse_payload(raw: bytes, filename: str):
+            text = raw.decode("utf-8-sig", "replace").strip()
+            if not text:
+                return []
+            # JSON array
+            if text[0] == "[":
+                data = json.loads(text)
+                return data if isinstance(data, list) else []
+            # single JSON object
+            if text[0] == "{":
+                try:
+                    obj = json.loads(text)
+                    if isinstance(obj, dict) and isinstance(obj.get("data"), list):
+                        return obj["data"]
+                    if isinstance(obj, dict):
+                        return [obj]
+                except json.JSONDecodeError:
+                    pass
+            # JSONL / NDJSON
+            rows = []
+            jsonl_ok = True
+            for line in text.splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    rows.append(json.loads(line))
+                except json.JSONDecodeError:
+                    jsonl_ok = False
+                    break
+            if jsonl_ok and rows:
+                return rows
+            # CSV (header row)
+            import csv
+            from io import StringIO
+            reader = csv.DictReader(StringIO(text))
+            return [dict(row) for row in reader]
+
+        def normalize(row: dict, org_id: str, org_login: str, upload_id: str):
+            rid = repo_id_of(row, org_login)
+            payload = {
+                k: v
+                for k, v in row.items()
+                if k
+                not in {
+                    "actor",
+                    "actor_id",
+                    "actor_ip",
+                    "user",
+                    "user_id",
+                    "org",
+                    "org_id",
+                    "business",
+                    "repo",
+                    "repo_id",
+                    "repository",
+                    "repository_id",
+                    "@timestamp",
+                    "created_at",
+                    "timestamp",
+                    "time",
+                    "date",
+                    "action",
+                    "operation_type",
+                    "event",
+                    "type",
+                    "_document_id",
+                    "document_id",
+                    "id",
+                    "request_id",
+                }
+                and not re.search(r"(login|name|email|url)$", k, re.I)
+            }
+            # strip nested actor/user login fields lightly
+            def scrub(value):
+                if isinstance(value, list):
+                    return [scrub(v) for v in value]
+                if isinstance(value, dict):
+                    out = {}
+                    for key, item in value.items():
+                        if re.search(r"(login|email|name|url)$", key, re.I):
+                            continue
+                        if key in ("actor", "user") and isinstance(item, dict):
+                            if item.get("id") is not None:
+                                out[key] = {"id": item["id"], **({"type": item["type"]} if item.get("type") else {})}
+                            continue
+                        out[key] = scrub(item)
+                    return out
+                return value
+
+            stamp = stamp_of(row)
+            created = row.get("created_at", stamp)
+            return {
+                "@timestamp": stamp,
+                "id": row_id(row, upload_id),
+                "created_at": created,
+                "action": action_of(row),
+                "actor": actor_of(row),
+                "payload": scrub(payload),
+                "_repo": rid,  # routing only; stripped before write
+                "_org": org_id,
+            }
+
+        def merge_audit(path: Path, incoming):
+            by_id = {str(row.get("id")): row for row in read_jsonl(path) if row.get("id") is not None}
+            for row in incoming:
+                by_id[str(row["id"])] = row
+            rows = sorted(by_id.values(), key=lambda item: (str(item.get("created_at") or ""), str(item.get("id") or "")))
+            write_jsonl(path, rows)
+            return len(rows)
+
+        status, listing, _ = api("GET", "/api/audit")
+        if status != 200:
+            raise SystemExit(f"list pending failed: HTTP {status} {listing}")
+        uploads = listing.get("uploads") or []
+        total_rows = 0
+        for item in uploads:
+            upload_id = str(item.get("id") or "")
+            org_id = str(item.get("org_id") or "")
+            if not upload_id or not re.fullmatch(r"[A-Za-z0-9._-]+", upload_id) or not org_id.isdigit():
+                print("::warning::skip upload with invalid id")
+                continue
+            org_login = item.get("org_login") or ""
+            status, body, headers = api("GET", f"/api/audit/{upload_id}/content", raw=True)
+            if status != 200:
+                print(f"::warning::skip {upload_id}: HTTP {status}")
+                continue
+            parsed = parse_payload(body, item.get("filename") or "audit.json")
+            by_repo = {}
+            skipped = 0
+            for raw in parsed:
+                if not isinstance(raw, dict):
+                    continue
+                row = normalize(raw, org_id, org_login, upload_id)
+                rid = row.pop("_repo", "")
+                row.pop("_org", None)
+                if rid and str(rid).isdigit():
+                    by_repo.setdefault(str(rid), []).append(row)
+                else:
+                    skipped += 1
+            if skipped:
+                print(f"skip {skipped} org-only rows (per-repo index only)")
+            for rid, rows in by_repo.items():
+                path = root / "github-repos" / rid / "audit.jsonl"
+                merge_audit(path, rows)
+                total_rows += len(rows)
+                print(f"github-repos/{rid}/audit.jsonl +{len(rows)}")
+                index = root / "github-repos" / rid / "index.json"
+                stay_inside(index)
+                if index.is_symlink():
+                    raise SystemExit("symlinks are not allowed")
+                if not index.is_file():
+                    index.parent.mkdir(parents=True, exist_ok=True)
+                    stay_inside(index.parent)
+                    index.write_text(
+                        json.dumps(
+                            {"id": int(rid), "name": "", "org": int(org_id), "owner": org_login},
+                            indent=2,
+                        )
+                        + "\n"
+                    )
+            done_status, done_body, _ = api("POST", f"/api/audit/{upload_id}/complete")
+            if done_status != 200:
+                print(f"::warning::complete {upload_id}: HTTP {done_status} {done_body}")
+            else:
+                print(f"consumed {upload_id}")
+
+        if output:
+            with open(output, "a") as handle:
+                handle.write(f"uploads={len(uploads)}\n")
+                handle.write(f"rows={total_rows}\n")
+        print(f"{len(uploads)} uploads, {total_rows} rows indexed")
+        PY

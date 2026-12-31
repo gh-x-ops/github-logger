@@ -1,0 +1,11 @@
+# Keep GitHub Actions used by the composite actions up to date.
+# directory "/" covers .github/workflows and a root action.yml.
+# "/*" covers the composite actions that live in top-level folders.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directories:
+      - "/"
+      - "/*"
+    schedule:
+      interval: weekly

@@ -1,0 +1,111 @@
+name: Repo index ids
+description: Write github-repos/{repoId}/index.json with repo and org ids only. Existing non-empty fields are kept. Names are not added. Does not commit.
+author: gh-x-ops
+
+branding:
+  icon: list
+  color: gray-dark
+
+inputs:
+  repositories:
+    description: JSON array from the repositories action (`id`, `org`).
+    required: true
+  folder:
+    description: Folder the indexes are written to, relative to the workspace.
+    required: false
+    default: .
+
+outputs:
+  repos:
+    description: Number of repository indexes written or updated.
+    value: ${{ steps.index.outputs.repos }}
+
+runs:
+  using: composite
+  steps:
+    - id: index
+      shell: bash
+      env:
+        INPUT_REPOSITORIES: ${{ inputs.repositories }}
+        INPUT_FOLDER: ${{ inputs.folder }}
+      run: |
+        set -euo pipefail
+        python3 - "$GITHUB_WORKSPACE" <<'PY'
+        import json, os, sys
+        from pathlib import Path
+
+        root = Path(sys.argv[1]).resolve()
+        folder = (os.environ.get("INPUT_FOLDER") or ".").strip() or "."
+        base = root if folder == "." else (root / folder).resolve()
+        if base != root and root not in base.parents:
+            raise SystemExit("folder must stay inside the workspace")
+        repositories = json.loads(os.environ.get("INPUT_REPOSITORIES") or "[]")
+        output = os.environ.get("GITHUB_OUTPUT")
+
+        def stay_inside(base, path):
+            base_real = Path(base).resolve()
+            target = Path(path)
+            lexical = target if target.is_absolute() else (base_real / target)
+            try:
+                relative = lexical.relative_to(base_real)
+            except ValueError:
+                raise SystemExit("path must stay inside the workspace")
+            current = base_real
+            for part in relative.parts:
+                if part in ("", "."):
+                    continue
+                if part == "..":
+                    raise SystemExit("path must stay inside the workspace")
+                current = current / part
+                if current.is_symlink():
+                    raise SystemExit("symlinks are not allowed")
+                if not current.exists():
+                    break
+            return target
+
+        def write_confined(base, path, text, binary=False):
+            target = stay_inside(base, path)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            stay_inside(base, target.parent)
+            if target.exists():
+                stay_inside(base, target)
+            if binary:
+                target.write_bytes(text)
+            else:
+                target.write_text(text)
+
+
+        def as_id(value):
+            text = str(value).strip()
+            return int(text) if text.isdigit() else value
+
+        written = 0
+        for repo in repositories:
+            repo_id = repo.get("id")
+            org_id = repo.get("org")
+            if repo_id is None or org_id is None or repo_id == "" or org_id == "":
+                continue
+            if not str(repo_id).isdigit() or not str(org_id).isdigit():
+                continue
+            path = base / "github-repos" / str(repo_id) / "index.json"
+            current = {}
+            stay_inside(base, path)
+            if path.is_symlink():
+                raise SystemExit("symlinks are not allowed")
+            if path.is_file():
+                try:
+                    loaded = json.loads(path.read_text())
+                except json.JSONDecodeError:
+                    loaded = {}
+                if isinstance(loaded, dict):
+                    current = {key: value for key, value in loaded.items() if value not in (None, "")}
+            current["repo"] = as_id(repo_id)
+            current["org"] = as_id(org_id)
+            write_confined(base, path, json.dumps(current, indent=2, sort_keys=True) + "\n")
+            written += 1
+
+        if output:
+            with open(output, "a") as handle:
+                handle.write(f"repos={written}\n")
+        print(f"{written} repository indexes")
+        PY
