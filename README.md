@@ -9,20 +9,18 @@ These actions request a GitHub App installation token through OIDC. The workflow
 Pin each action to a full commit SHA.
 
 ```yaml
-- uses: gh-x-ops/github-logger/window@COMMIT_SHA
+- uses: gh-x-ops/github-logger/window@8ee3a6f3230eda6fc050b963af8a41e645a0d652
 - id: repositories
-  uses: gh-x-ops/github-logger/repositories@COMMIT_SHA
+  uses: gh-x-ops/github-logger/repositories@8ee3a6f3230eda6fc050b963af8a41e645a0d652
   with:
     app-id: ${{ env.APP_ID }}
     installation-id: ${{ matrix.installation_id }}
-- uses: gh-x-ops/github-logger/insights@COMMIT_SHA
+- uses: gh-x-ops/github-logger/insights@8ee3a6f3230eda6fc050b963af8a41e645a0d652
   with:
     app-id: ${{ env.APP_ID }}
     installation-id: ${{ matrix.installation_id }}
     repositories: ${{ steps.repositories.outputs.repositories }}
 ```
-
-Replace `COMMIT_SHA` with the commit you intend to run.
 
 ## Actions
 
